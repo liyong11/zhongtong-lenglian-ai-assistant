@@ -39,6 +39,28 @@ const ADMIN_NO_AUTH = /^(1|true|yes|on)$/i.test(String(process.env.ADMIN_NO_AUTH
 const ADMIN_LOGIN_RATE_LIMIT = Number(process.env.ADMIN_LOGIN_RATE_LIMIT || 10);
 // 反代后取真实客户端 IP 的可信来源（逗号分隔 CIDR/IP）。只有来自这些地址的请求才采信 XFF
 const TRUST_PROXY = String(process.env.TRUST_PROXY || '127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16');
+
+// ---------- 可调参数 ----------
+// 全部可用环境变量覆盖。改 .env 后 `docker compose up -d` 即生效，不用改代码、不用重新 build。
+// 本段是这些参数的唯一真源，不要在业务代码里再写裸数字。
+function envNum(name, fallback, min) {
+  const raw = process.env[name];
+  const n = Number(raw);
+  if (raw === undefined || raw === '' || !Number.isFinite(n)) return fallback;
+  return n < min ? min : n;
+}
+// 请求体与图片体积上限（单位 MB）
+const MAX_BODY_MB = envNum('MAX_BODY_MB', 8, 1); // 普通 JSON 请求体（对话历史走这里）
+const MAX_UPLOAD_MB = envNum('MAX_UPLOAD_MB', 2, 1); // 后台上传头像/图标
+const MAX_IMAGE_MB = envNum('MAX_IMAGE_MB', 8, 1); // 图片代理单张上限
+// 超时与缓存
+const SSE_TIMEOUT_SEC = envNum('SSE_TIMEOUT_SEC', 120, 10); // 单条流最长存活秒数
+const IMGPROXY_MAX_HOPS = envNum('IMGPROXY_MAX_HOPS', 3, 0); // 图片代理最多跟随几跳重定向
+const IMGPROXY_CACHE_SEC = envNum('IMGPROXY_CACHE_SEC', 3600, 0); // 图片代理响应缓存秒数，0 = 不缓存
+// 后台会话
+const ADMIN_SESSION_TTL_HOURS = envNum('ADMIN_SESSION_TTL_HOURS', 168, 1); // 登录态有效期（小时）
+const ADMIN_LOGIN_STATE_TTL_SEC = envNum('ADMIN_LOGIN_STATE_TTL_SEC', 300, 30); // 钉钉 OAuth state 有效期
+
 const DATA_DIR = path.resolve(process.env.DATA_DIR || __dirname); // 运行时数据目录（Docker 里挂 /data）
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const CFG_PATH = path.join(DATA_DIR, 'config.json');
@@ -55,7 +77,7 @@ const UPLOAD_TYPES = {
 const UPLOAD_NAME_RE = /^[a-z0-9-]+\.(png|jpg|gif|webp)$/;
 const SESSIONS_PATH = path.join(DATA_DIR, 'sessions.json');
 const SESSION_COOKIE = 'zto_admin_sess';
-const SESSION_TTL = 7 * 24 * 60 * 60 * 1000;
+const SESSION_TTL = ADMIN_SESSION_TTL_HOURS * 60 * 60 * 1000;
 
 // JSON 配置读写：损坏时备份并回退空配置；写入走临时文件 + rename，避免写入中途崩溃留下截断 JSON
 function loadJson(filePath, label) {
@@ -314,17 +336,27 @@ function readBodyRaw(req, maxBytes, tooLargeMessage) {
     // 逐段 += Buffer 会触发逐段 toString('utf8')，把切开的多字节字符替换成 �
     const parts = [];
     let size = 0;
+    let exceeded = false;
     req.on('data', (c) => {
+      if (exceeded) return;
       parts.push(c);
       size += c.length;
-      if (size > maxBytes) { reject(new Error(tooLargeMessage)); req.destroy(); }
+      if (size > maxBytes) {
+        // 不能在这里 req.destroy()：会把 socket 直接掐掉，客户端只看到连接重置，
+        // 拿不到「超过上限」的提示。改为停止缓存、丢弃后续数据，让调用方能正常回错误。
+        exceeded = true;
+        parts.length = 0;
+        req.removeAllListeners('data');
+        req.resume();
+        reject(new Error(tooLargeMessage));
+      }
     });
-    req.on('end', () => resolve(Buffer.concat(parts)));
-    req.on('error', reject);
+    req.on('end', () => { if (!exceeded) resolve(Buffer.concat(parts)); });
+    req.on('error', (e) => { if (!exceeded) reject(e); });
   });
 }
 function readBody(req) {
-  return readBodyRaw(req, 8 * 1024 * 1024, 'body too large').then((buf) => {
+  return readBodyRaw(req, MAX_BODY_MB * 1024 * 1024, 'body too large').then((buf) => {
     const raw = buf.toString('utf8');
     try { return raw ? JSON.parse(raw) : {}; }
     catch (e) { throw new Error('invalid JSON body'); }
@@ -845,8 +877,8 @@ async function handleRequest(req, res) {
     const redirect = new URL(req.url, 'http://localhost').searchParams.get('redirect') || '/admin';
     if (!redirect.startsWith('/') || redirect.startsWith('//')) { send(res, 400, { success: false, error: 'redirect 必须是站内路径' }); return; }
     const state = crypto.randomBytes(16).toString('hex');
-    loginStates.set(state, { redirect: redirect, expires: Date.now() + 5 * 60 * 1000 });
-    setTimeout(() => loginStates.delete(state), 5 * 60 * 1000);
+    loginStates.set(state, { redirect: redirect, expires: Date.now() + ADMIN_LOGIN_STATE_TTL_SEC * 1000 });
+    setTimeout(() => loginStates.delete(state), ADMIN_LOGIN_STATE_TTL_SEC * 1000);
     // 回调地址按请求来源推导（反代场景读 X-Forwarded-*），必须与钉钉开放平台「授权回调地址」完全一致
     const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
     const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:' + PORT);
@@ -1021,7 +1053,7 @@ async function handleRequest(req, res) {
     const ext = UPLOAD_TYPES[type];
     if (!ext) { send(res, 400, { success: false, error: '仅支持 PNG / JPG / GIF / WebP 图片' }); return; }
     let buf;
-    try { buf = await readBodyRaw(req, 2 * 1024 * 1024, '图片不能超过 2MB'); }
+    try { buf = await readBodyRaw(req, MAX_UPLOAD_MB * 1024 * 1024, '图片不能超过 ' + MAX_UPLOAD_MB + 'MB'); }
     catch (e) { send(res, 400, { success: false, error: e.message }); return; }
     if (!buf.length) { send(res, 400, { success: false, error: '上传内容为空' }); return; }
     const filename = Date.now().toString(36) + '-' + crypto.randomBytes(4).toString('hex') + ext;
@@ -1061,8 +1093,8 @@ async function handleRequest(req, res) {
     // 全局并发上限：超过直接 429，避免高并发把服务器内存/CPU 拖垮
     if (activeStreams >= MAX_CONCURRENT_STREAMS) { send(res, 429, { success: false, error: '当前咨询人数较多，请稍等几秒再试' }); return; }
     activeStreams++;
-    // 单条流最长 120s，防止长连接堆积
-    const streamTimeout = setTimeout(() => { try { res.end(); } catch (e) { /* 忽略 */ } }, 120000);
+    // 单条流最长 SSE_TIMEOUT_SEC 秒，防止长连接堆积
+    const streamTimeout = setTimeout(() => { try { res.end(); } catch (e) { /* 忽略 */ } }, SSE_TIMEOUT_SEC * 1000);
     let released = false;
     const releaseStream = () => { if (released) return; released = true; activeStreams = Math.max(0, activeStreams - 1); clearTimeout(streamTimeout); };
     res.on('close', releaseStream);
@@ -1149,12 +1181,12 @@ async function handleRequest(req, res) {
     try { target = new URL(new URL(req.url, 'http://localhost').searchParams.get('url') || ''); }
     catch (e) { target = null; }
     if (!target || !/^https?:$/.test(target.protocol)) { send(res, 400, { error: 'url 参数缺失或非法' }); return; }
-    const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+    const MAX_IMAGE_BYTES = MAX_IMAGE_MB * 1024 * 1024;
     try {
       let current = target;
       let r = null;
       // 手动跟随重定向：每一跳都重新校验，避免 302 到内网绕过黑名单
-      for (let hop = 0; hop <= 3; hop++) {
+      for (let hop = 0; hop <= IMGPROXY_MAX_HOPS; hop++) {
         const port = current.port ? Number(current.port) : (current.protocol === 'https:' ? 443 : 80);
         if (!/^https?:$/.test(current.protocol) || (port !== 80 && port !== 443)) {
           send(res, 403, { error: '仅允许代理 80/443 端口的 HTTP(S) 图片' });
@@ -1180,7 +1212,7 @@ async function handleRequest(req, res) {
       res.writeHead(200, {
         'Content-Type': ct,
         'Content-Length': buf.length,
-        'Cache-Control': 'public, max-age=3600',
+        'Cache-Control': 'public, max-age=' + IMGPROXY_CACHE_SEC,
         'X-Content-Type-Options': 'nosniff',
         'X-Img-Proxy': 'bailian'
       });
@@ -1270,6 +1302,9 @@ server.listen(PORT, () => {
   }
   console.log('  后台防爆破: ' + (ADMIN_LOGIN_RATE_LIMIT > 0 ? '每 IP ' + ADMIN_LOGIN_RATE_LIMIT + ' 次失败/分钟' : '未启用'));
   console.log('  可信反代 : ' + TRUST_PROXY);
+  console.log('  SSE 并发 : 上限 ' + MAX_CONCURRENT_STREAMS + '，单条流最长 ' + SSE_TIMEOUT_SEC + ' 秒');
+  console.log('  体积上限 : 请求体 ' + MAX_BODY_MB + 'MB / 头像 ' + MAX_UPLOAD_MB + 'MB / 图片代理 ' + MAX_IMAGE_MB + 'MB');
+  console.log('  后台会话 : 登录态 ' + ADMIN_SESSION_TTL_HOURS + ' 小时');
   console.log('');
 });
 

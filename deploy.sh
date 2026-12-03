@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+#
+# 中通冷链 AI 智能助理 —— 一键部署 / 升级脚本
+# 适用：Linux（x86_64 / arm64），已装 Docker Engine 24+ 与 Compose v2
+#
+# 用法：
+#   sudo ./deploy.sh                首次部署（已存在则更新代码并重建）
+#   sudo ./deploy.sh --config-only  只重建容器，不构建镜像（改 .env 后用）
+#   sudo ./deploy.sh --upgrade      拉最新代码 + 重建镜像 + 重启
+#   sudo ./deploy.sh --reset        删容器和镜像后全量重建（data/ 保留）
+#   sudo ./deploy.sh --help         看这段说明
+#
+set -euo pipefail
+
+# ============================================================================
+#                         ↓↓↓ 在这里改你的参数 ↓↓↓
+# ============================================================================
+REPO_URL="https://github.com/liyong11/zhongtong-lenglian-ai-assistant.git"
+REPO_BRANCH="main"
+INSTALL_DIR="/opt/zto-ai-assistant"          # 部署目录（代码 + data + .env 都在这）
+
+APP_PORT="8787"                              # 业务口：气泡 / embed.js / 对话接口
+APP_BIND="0.0.0.0"                           # 前面有同机 nginx 时建议改 127.0.0.1
+ADMIN_PORT="8788"                            # 管理口：/admin 与后台接口
+ADMIN_BIND="127.0.0.1"                       # 管理口绑定地址，保持回环最安全
+PUBLIC_ORIGIN="https://ai.example.com"       # 最终对外 HTTPS 地址（用钉钉必须填对）
+
+ADMIN_NO_AUTH="1"                            # 1 = 打开 /admin 直接进（管理口仅内网时用）
+ADMIN_TOKEN=""                               # 不用钉钉又不想免鉴权时填随机串
+DINGTALK_APP_KEY=""
+DINGTALK_APP_SECRET=""
+DINGTALK_CORP_ID=""
+
+CHAT_RATE_WINDOW="60"                        # 限流窗口（秒）
+CHAT_RATE_LIMIT="120"                        # 每窗口每 IP 上限，0 = 不限
+CHAT_RATE_EXEMPT=""                          # 豁免 IP/CIDR，例：1.2.3.4,10.0.0.0/8
+ADMIN_LOGIN_RATE_LIMIT="10"                  # 后台鉴权失败限流（防爆破）
+
+SSE_MAX_CONCURRENT="100"                     # 全局并发流上限
+SSE_TIMEOUT_SEC="120"                        # 单条流最长秒数
+MAX_BODY_MB="8"                              # JSON 请求体上限
+MAX_UPLOAD_MB="2"                            # 后台上传图片上限
+MAX_IMAGE_MB="8"                             # 图片代理单张上限
+ADMIN_SESSION_TTL_HOURS="168"                # 后台登录态有效期（小时）
+
+TRUST_PROXY="127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+
+NPM_REGISTRY="https://registry.npmmirror.com"
+NODE_IMAGE="docker.m.daocloud.io/library/node:22-alpine"
+# ============================================================================
+#                         ↑↑↑ 以上是全部可调项 ↑↑↑
+# ============================================================================
+
+MODE="deploy"
+for arg in "$@"; do
+  case "$arg" in
+    --upgrade)     MODE="upgrade" ;;
+    --config-only) MODE="config" ;;
+    --reset)       MODE="reset" ;;
+    -h|--help)     sed -n '3,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) printf '未知参数: %s\n可用: --upgrade / --config-only / --reset / --help\n' "$arg" >&2; exit 2 ;;
+  esac
+done
+
+C_OK=$'\033[32m'; C_WARN=$'\033[33m'; C_ERR=$'\033[31m'; C_INFO=$'\033[36m'; C_END=$'\033[0m'
+info() { printf '%s[信息]%s %s\n' "$C_INFO" "$C_END" "$*"; }
+ok()   { printf '%s[完成]%s %s\n' "$C_OK" "$C_END" "$*"; }
+warn() { printf '%s[注意]%s %s\n' "$C_WARN" "$C_END" "$*"; }
+die()  { printf '%s[失败]%s %s\n' "$C_ERR" "$C_END" "$*" >&2; exit 1; }
+
+# 权限包装：root 直接跑，普通用户走 sudo
+if [ "$(id -u)" -eq 0 ]; then
+  SUDO=()
+else
+  command -v sudo >/dev/null 2>&1 || die "当前非 root 且没有 sudo，请用 root 执行"
+  SUDO=(sudo)
+fi
+run() { if [ "${#SUDO[@]}" -eq 0 ]; then "$@"; else "${SUDO[@]}" "$@"; fi; }
+dc()  { run docker compose "$@"; }
+
+# ---------- 0. 前置检查 ----------
+info "检查运行环境"
+command -v docker >/dev/null 2>&1 || die "未安装 Docker，请先装 Docker Engine"
+run docker info >/dev/null 2>&1 || die "连不上 Docker 守护进程，请先 systemctl start docker"
+run docker compose version >/dev/null 2>&1 || die "缺少 Docker Compose v2（docker compose 命令不可用）"
+ok "Docker $(run docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?') / Compose $(run docker compose version --short 2>/dev/null || echo '?')"
+
+HAS_CURL=0
+command -v curl >/dev/null 2>&1 && HAS_CURL=1 || warn "未装 curl，健康检查将改用容器内探测"
+
+# ---------- 1. 准备代码 ----------
+fetch_code() {
+  local dir="$1" tmp url
+  if command -v git >/dev/null 2>&1; then
+    info "git clone $REPO_BRANCH"
+    run git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$dir" || return 1
+  else
+    info "未装 git，改用 tarball 下载"
+    url="https://codeload.github.com/liyong11/zhongtong-lenglian-ai-assistant/tar.gz/refs/heads/$REPO_BRANCH"
+    tmp="$(mktemp -d)"
+    if command -v curl >/dev/null 2>&1; then
+      curl -fsSL "$url" -o "$tmp/repo.tar.gz" || { rm -rf "$tmp"; return 1; }
+    elif command -v wget >/dev/null 2>&1; then
+      wget -q "$url" -O "$tmp/repo.tar.gz" || { rm -rf "$tmp"; return 1; }
+    else
+      rm -rf "$tmp"; return 1
+    fi
+    run mkdir -p "$dir"
+    run tar xzf "$tmp/repo.tar.gz" -C "$dir" --strip-components=1
+    rm -rf "$tmp"
+  fi
+}
+
+if [ ! -f "$INSTALL_DIR/docker-compose.yml" ]; then
+  info "首次部署，准备 $INSTALL_DIR"
+  run mkdir -p "$INSTALL_DIR"
+  fetch_code "$INSTALL_DIR" || die "代码下载失败，请检查网络/代理"
+  ok "代码就绪"
+elif [ "$MODE" != "config" ] && [ -d "$INSTALL_DIR/.git" ]; then
+  info "更新代码到 $REPO_BRANCH 最新"
+  if run git -C "$INSTALL_DIR" fetch --depth 1 origin "$REPO_BRANCH" \
+     && run git -C "$INSTALL_DIR" reset --hard "origin/$REPO_BRANCH"; then
+    ok "代码已更新"
+  else
+    warn "代码更新失败，继续用当前代码"
+  fi
+fi
+
+cd "$INSTALL_DIR" || die "进不去 $INSTALL_DIR"
+
+# ---------- 2. 写 .env ----------
+ENV_FILE="$INSTALL_DIR/.env"
+if [ -f "$ENV_FILE" ]; then
+  cp "$ENV_FILE" "$ENV_FILE.bak.$(date +%Y%m%d%H%M%S)"
+  info "已备份旧 .env"
+fi
+cat > "$ENV_FILE" <<EOF
+# 由 deploy.sh 生成于 $(date '+%Y-%m-%d %H:%M:%S')
+# 改完必须 docker compose up -d 才生效（restart 不重读 .env）
+
+APP_PORT=$APP_PORT
+APP_BIND=$APP_BIND
+ADMIN_PORT=$ADMIN_PORT
+ADMIN_BIND=$ADMIN_BIND
+
+PUBLIC_ORIGIN=$PUBLIC_ORIGIN
+
+ADMIN_NO_AUTH=$ADMIN_NO_AUTH
+ADMIN_TOKEN=$ADMIN_TOKEN
+DINGTALK_APP_KEY=$DINGTALK_APP_KEY
+DINGTALK_APP_SECRET=$DINGTALK_APP_SECRET
+DINGTALK_CORP_ID=$DINGTALK_CORP_ID
+
+CHAT_RATE_WINDOW=$CHAT_RATE_WINDOW
+CHAT_RATE_LIMIT=$CHAT_RATE_LIMIT
+CHAT_RATE_EXEMPT=$CHAT_RATE_EXEMPT
+ADMIN_LOGIN_RATE_LIMIT=$ADMIN_LOGIN_RATE_LIMIT
+TRUST_PROXY=$TRUST_PROXY
+
+SSE_MAX_CONCURRENT=$SSE_MAX_CONCURRENT
+SSE_TIMEOUT_SEC=$SSE_TIMEOUT_SEC
+MAX_BODY_MB=$MAX_BODY_MB
+MAX_UPLOAD_MB=$MAX_UPLOAD_MB
+MAX_IMAGE_MB=$MAX_IMAGE_MB
+ADMIN_SESSION_TTL_HOURS=$ADMIN_SESSION_TTL_HOURS
+
+NPM_REGISTRY=$NPM_REGISTRY
+NODE_IMAGE=$NODE_IMAGE
+EOF
+chmod 600 "$ENV_FILE"
+ok ".env 已写入（600）"
+
+# 提前拦住必然启动失败的组合
+if [ "$ADMIN_NO_AUTH" != "1" ] && [ -z "$ADMIN_TOKEN" ] \
+   && { [ -z "$DINGTALK_APP_KEY" ] || [ -z "$DINGTALK_APP_SECRET" ] || [ -z "$DINGTALK_CORP_ID" ]; }; then
+  die "ADMIN_NO_AUTH=0，但 ADMIN_TOKEN 和钉钉凭据都不完整，服务会拒绝启动。
+       要免鉴权 → ADMIN_NO_AUTH=1；要令牌 → 填 ADMIN_TOKEN。"
+fi
+
+# ---------- 3. 初始化 data ----------
+run mkdir -p "$INSTALL_DIR/data"
+if [ ! -f "$INSTALL_DIR/data/config.json" ]; then
+  run cp bailian-proxy/config.example.json data/config.json
+  run chmod 600 data/config.json
+  NEED_CFG=1
+else
+  NEED_CFG=0
+fi
+# 容器内是 uid 1000 的 node 用户，属主不对会 EACCES
+run chown -R 1000:1000 "$INSTALL_DIR/data" || warn "chown 失败，若启动报 EACCES 请手动 chown -R 1000:1000 data"
+[ "$NEED_CFG" = "1" ] && warn "已生成 data/config.json 模板，需填真实 apiKey（见文末）"
+
+# ---------- 4. 构建与启动 ----------
+case "$MODE" in
+  reset)
+    info "清理容器与本地镜像（data/ 保留）"
+    dc down --rmi local --remove-orphans 2>/dev/null || true
+    info "全量构建（2~5 分钟）"
+    dc build --no-cache || die "镜像构建失败"
+    dc up -d || die "容器启动失败"
+    ;;
+  upgrade)
+    info "重新构建镜像"
+    dc build || die "镜像构建失败"
+    dc up -d || die "容器启动失败"
+    ;;
+  config)
+    info "仅重建容器"
+    dc up -d --force-recreate || die "容器启动失败"
+    ;;
+  *)
+    if [ -z "$(run docker images -q zto-ai-assistant:latest 2>/dev/null)" ]; then
+      info "首次构建镜像（2~5 分钟，请耐心等）"
+      dc build || die "镜像构建失败"
+    else
+      info "镜像已存在，跳过构建（要强制重建用 --reset）"
+    fi
+    dc up -d || die "容器启动失败"
+    ;;
+esac
+
+# ---------- 5. 等就绪 ----------
+info "等待服务就绪"
+HEALTHY=0
+for _ in $(seq 1 40); do
+  if [ "$HAS_CURL" = "1" ]; then
+    curl -fsS --max-time 2 "http://127.0.0.1:${APP_PORT}/api/ping" >/dev/null 2>&1 && { HEALTHY=1; break; }
+  else
+    dc exec -T app node -e "fetch('http://127.0.0.1:8787/api/ping').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" >/dev/null 2>&1 && { HEALTHY=1; break; }
+  fi
+  sleep 1
+done
+
+echo
+if [ "$HEALTHY" = "1" ]; then
+  ok "服务已就绪"
+else
+  warn "健康检查未通过，最近日志："
+  dc logs --tail=30 app || true
+fi
+
+echo
+dc ps || true
+
+# ---------- 6. 参数回显 ----------
+echo
+info "生效参数（取自启动日志）"
+dc logs app 2>&1 | grep -E "限流|可信反代|SSE|体积|后台会话|监听|鉴权" | sed 's/^/    /' || true
+
+# ---------- 7. 验证隔离 ----------
+echo
+info "验证端口隔离"
+if [ "$HAS_CURL" = "1" ]; then
+  BIZ=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${APP_PORT}/admin" 2>/dev/null) || true
+  ADM=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://127.0.0.1:${ADMIN_PORT}/admin" 2>/dev/null) || true
+  # curl 连不上时 http_code 是 000，视为未响应
+  if [ -z "$BIZ" ] || [ "$BIZ" = "000" ]; then BIZ="ERR"; fi
+  if [ -z "$ADM" ] || [ "$ADM" = "000" ]; then ADM="ERR"; fi
+  if [ "$BIZ" = "404" ]; then ok "业务口 /admin → 404（后台已隔离）"; else warn "业务口 /admin → ${BIZ}（期望 404）"; fi
+  if [ "$ADM" = "200" ]; then ok "管理口 /admin → 200（可访问）"; else warn "管理口 /admin → ${ADM}（期望 200，检查 ADMIN_BIND 与防火墙）"; fi
+else
+  info "无 curl，跳过 HTTP 验证"
+fi
+
+# ---------- 8. 收尾 ----------
+echo
+echo "============================================================"
+printf '%s部署完成%s\n' "$C_OK" "$C_END"
+echo "============================================================"
+echo "  部署目录 : $INSTALL_DIR"
+echo "  业务口   : http://127.0.0.1:${APP_PORT}"
+echo "  管理口   : http://127.0.0.1:${ADMIN_PORT}/admin"
+echo
+if grep -q "你的百炼APIKey" "$INSTALL_DIR/data/config.json" 2>/dev/null; then
+  warn "apiKey 还是占位符，下一步必做："
+  echo "    sudo vi $INSTALL_DIR/data/config.json     # 填 apiKey，appId 与 model 二选一"
+  echo "    cd $INSTALL_DIR && sudo docker compose restart app"
+  echo
+fi
+echo "  改参数：编辑 $INSTALL_DIR/.env 后 cd $INSTALL_DIR && sudo docker compose up -d"
+echo "          或改本脚本顶部变量后重跑 sudo ./deploy.sh --config-only"
+echo
+echo "  常用："
+echo "    sudo docker compose -f $INSTALL_DIR/docker-compose.yml ps"
+echo "    sudo docker compose -f $INSTALL_DIR/docker-compose.yml logs -f app"
+echo

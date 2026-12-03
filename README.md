@@ -50,6 +50,28 @@ pnpm start          # 启动代理，默认端口 8787（PORT 环境变量可覆
 
 > 钉钉扫码回调要求 HTTPS 域名，且回调走**管理员浏览器**（不是服务器出网），所以管理口需让管理员能访问。若管理员不出内网，直接用 `ADMIN_TOKEN`，不启用钉钉；若要在外网登录后台，则管理口也要有公网可达的 HTTPS 域名。
 
+### 一键脚本（推荐）
+
+不想手工敲下面十几步，直接用仓库根目录的 `deploy.sh`：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/liyong11/zhongtong-lenglian-ai-assistant/main/deploy.sh -o deploy.sh
+chmod +x deploy.sh
+vi deploy.sh      # 只改顶部 INSTALL_DIR / PUBLIC_ORIGIN / APP_BIND 等十来个变量
+sudo ./deploy.sh
+```
+
+| 命令 | 用途 |
+| --- | --- |
+| `sudo ./deploy.sh` | 首次部署；已部署则更新代码 + 重建 |
+| `sudo ./deploy.sh --config-only` | 只重建容器，**改完 `.env` 用这个** |
+| `sudo ./deploy.sh --upgrade` | 拉最新代码 + 重建镜像 + 重启 |
+| `sudo ./deploy.sh --reset` | 删容器和镜像后全量重建（`data/` 保留） |
+
+脚本包含：拉代码、生成 `.env`（600 权限）、自动 `chown 1000:1000 data`、构建前拦住必然启动失败的鉴权组合、健康检查、端口隔离自检。
+
+**所有可调参数都在 `.env` 里，改完 `docker compose up -d` 就行，不用改代码、不用重新 build。**
+
 ### 0. 准备清单
 
 - 一台 Linux 服务器（Ubuntu 22.04/24.04，2 核 4G 起），能 SSH 登录
@@ -526,7 +548,16 @@ https://你的域名/api/auth/dingtalk/callback
 | `CHAT_RATE_WINDOW` | `60` | 对话限流窗口（秒） |
 | `CHAT_RATE_LIMIT` | `120` | 每窗口每 IP 请求上限，`0` 关闭 |
 | `CHAT_RATE_EXEMPT` | 空 | 限流豁免的 IP / CIDR（逗号分隔），用于办公网 NAT 共用出口 IP 场景；豁免只跳过每 IP 计数，`SSE_MAX_CONCURRENT` 仍然生效 |
-| `SSE_MAX_CONCURRENT` | `50` | 全局 SSE 流并发上限，超出返回 429「咨询人数较多」；2核4G 机器可调到 50~100 |
+| `ADMIN_LOGIN_RATE_LIMIT` | `10` | 每 IP 每分钟后台鉴权失败上限，防暴力破解，`0` 关闭 |
+| `SSE_MAX_CONCURRENT` | `100` | 全局 SSE 流并发上限，超出返回 429「咨询人数较多」；2核4G 机器可调到 50~100 |
+| `SSE_TIMEOUT_SEC` | `120` | 单条流的生命周期上限（秒），超时强制断开 |
+| `MAX_BODY_MB` | `8` | JSON 请求体上限（MB） |
+| `MAX_UPLOAD_MB` | `2` | 后台上传头像/图标的单文件上限（MB） |
+| `MAX_IMAGE_MB` | `8` | 图片代理 `/api/imgproxy` 单张上限（MB） |
+| `ADMIN_SESSION_TTL_HOURS` | `168` | 后台登录态有效期（小时），默认 7 天 |
+| `TRUST_PROXY` | 本机 + RFC1918 | 可信反代网段，见上文说明 |
+
+> 以上参数全部可在 `.env` 调整，改完 `docker compose up -d` 生效，**不需要改代码、不需要重新 build**。
 
 ## 安全说明
 
