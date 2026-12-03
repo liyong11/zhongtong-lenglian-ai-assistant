@@ -68,7 +68,7 @@ sudo ./deploy.sh
 | `sudo ./deploy.sh --upgrade` | 拉最新代码 + 重建镜像 + 重启 |
 | `sudo ./deploy.sh --reset` | 删容器和镜像后全量重建（`data/` 保留） |
 
-脚本包含：拉代码、生成 `.env`（600 权限）、自动 `chown 1000:1000 data`、构建前拦住必然启动失败的鉴权组合、健康检查、端口隔离自检。
+脚本包含：拉代码（git 失败自动回落 tarball）、生成 `.env`（600 权限）、自动 `chown 1000:1000 data`、构建前拦住必然启动失败的鉴权组合、健康检查、端口隔离自检。
 
 **所有可调参数都在 `.env` 里，改完 `docker compose up -d` 就行，不用改代码、不用重新 build。**
 

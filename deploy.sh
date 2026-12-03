@@ -89,26 +89,40 @@ HAS_CURL=0
 command -v curl >/dev/null 2>&1 && HAS_CURL=1 || warn "未装 curl，健康检查将改用容器内探测"
 
 # ---------- 1. 准备代码 ----------
+# 两种取码方式：git clone（可增量更新）与 tarball（只需 curl/wget）。
+# 内网常出现 git 走代理 502 / 直连超时，所以 git 失败会自动回落 tarball。
+tarball_url() {
+  printf 'https://codeload.github.com/liyong11/zhongtong-lenglian-ai-assistant/tar.gz/refs/heads/%s' "$REPO_BRANCH"
+}
+
+fetch_by_tarball() {
+  local dir="$1" tmp
+  info "改用 tarball 下载"
+  tmp="$(mktemp -d)"
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$(tarball_url)" -o "$tmp/repo.tar.gz" || { rm -rf "$tmp"; return 1; }
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q "$(tarball_url)" -O "$tmp/repo.tar.gz" || { rm -rf "$tmp"; return 1; }
+  else
+    warn "既没有 curl 也没有 wget，无法下载"
+    rm -rf "$tmp"; return 1
+  fi
+  run mkdir -p "$dir"
+  run tar xzf "$tmp/repo.tar.gz" -C "$dir" --strip-components=1
+  rm -rf "$tmp"
+}
+
 fetch_code() {
-  local dir="$1" tmp url
+  local dir="$1"
   if command -v git >/dev/null 2>&1; then
     info "git clone $REPO_BRANCH"
-    run git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$dir" || return 1
-  else
-    info "未装 git，改用 tarball 下载"
-    url="https://codeload.github.com/liyong11/zhongtong-lenglian-ai-assistant/tar.gz/refs/heads/$REPO_BRANCH"
-    tmp="$(mktemp -d)"
-    if command -v curl >/dev/null 2>&1; then
-      curl -fsSL "$url" -o "$tmp/repo.tar.gz" || { rm -rf "$tmp"; return 1; }
-    elif command -v wget >/dev/null 2>&1; then
-      wget -q "$url" -O "$tmp/repo.tar.gz" || { rm -rf "$tmp"; return 1; }
-    else
-      rm -rf "$tmp"; return 1
+    if run git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" "$dir"; then
+      return 0
     fi
-    run mkdir -p "$dir"
-    run tar xzf "$tmp/repo.tar.gz" -C "$dir" --strip-components=1
-    rm -rf "$tmp"
+    warn "git clone 失败（内网常见：代理 502 / 443 超时），改用 tarball"
+    run rm -rf "$dir"
   fi
+  fetch_by_tarball "$dir"
 }
 
 if [ ! -f "$INSTALL_DIR/docker-compose.yml" ]; then
@@ -116,13 +130,26 @@ if [ ! -f "$INSTALL_DIR/docker-compose.yml" ]; then
   run mkdir -p "$INSTALL_DIR"
   fetch_code "$INSTALL_DIR" || die "代码下载失败，请检查网络/代理"
   ok "代码就绪"
-elif [ "$MODE" != "config" ] && [ -d "$INSTALL_DIR/.git" ]; then
-  info "更新代码到 $REPO_BRANCH 最新"
+elif [ "$MODE" = "config" ]; then
+  info "跳过代码更新（--config-only）"
+elif [ -d "$INSTALL_DIR/.git" ]; then
+  info "更新代码到 $REPO_BRANCH 最新（git 模式）"
   if run git -C "$INSTALL_DIR" fetch --depth 1 origin "$REPO_BRANCH" \
      && run git -C "$INSTALL_DIR" reset --hard "origin/$REPO_BRANCH"; then
     ok "代码已更新"
   else
     warn "代码更新失败，继续用当前代码"
+  fi
+else
+  # tarball 模式（git 不可用时的回落）：重新下载覆盖代码。
+  # data/ 与 .env 都不在下面的清理清单里，天然保留，不用备份搬移。
+  info "更新代码（tarball 模式，data/ 与 .env 保留原地）"
+  CLEAN_LIST="Dockerfile docker-compose.yml .env.example .dockerignore package.json package-lock.json pnpm-lock.yaml pnpm-workspace.yaml vite.config.mjs index.html README.md deploy.sh src public docs bailian-proxy dist node_modules"
+  for item in $CLEAN_LIST; do run rm -rf "$INSTALL_DIR/$item"; done
+  if fetch_by_tarball "$INSTALL_DIR"; then
+    ok "代码已更新（data/ 与 .env 未改动）"
+  else
+    warn "代码更新失败，旧代码已被清理，请手动重新下载：$REPO_URL"
   fi
 fi
 
