@@ -126,6 +126,8 @@ DINGTALK_CORP_ID=dingxxxx
 - `ADMIN_TOKEN` 只在钉钉配好之前过渡用。**钉钉生效后留空即可**。
 - 若 `ADMIN_NO_AUTH=0`（默认）且钉钉和 token 都为空又开了管理口，**服务会直接启动失败**，不会裸奔。
 - `ADMIN_LOGIN_RATE_LIMIT`（默认 10）：每 IP 每分钟后台鉴权失败上限，防暴力破解。
+- `CHAT_RATE_WINDOW`（默认 60 秒）+ `CHAT_RATE_LIMIT`（默认 120）：业务口对话接口的限流窗口与次数，都按 IP 计。`CHAT_RATE_LIMIT=0` 关闭次数限制。
+- `CHAT_RATE_EXEMPT`（默认空）：限流豁免，逗号分隔 IP 或 CIDR，如 `1.2.3.4,10.0.0.0/8`。**办公网 NAT 场景必看**：所有人共用出口 IP 时会一起消耗同一个桶，把出口 IP 填进来即可跳过按 IP 计数（`SSE_MAX_CONCURRENT` 的总量保护仍然生效）。
 - `TRUST_PROXY`（默认本机 + RFC1918 内网）：只有来自这些地址的请求才采信 `X-Forwarded-For`。反代与容器同机时默认值已覆盖，**无需修改**；反代在别的网段（如云 SLB `100.64.0.0/10`）时才需追加，否则限流会把所有人当成同一个 IP。
 
 ```bash
@@ -320,6 +322,7 @@ certbot certonly --nginx -d "$ADMIN_DOMAIN"
 - 管理入口若只在内网用，可直接 `listen 8443 ssl` + 自签证书，不申请公网证书。
 - 公司已有 HTTPS 网关时，把同样两组规则搬过去；`/api/chat/stream` 必须 `proxy_buffering off`、`proxy_read_timeout 300s`。
 - 反代不在默认 `TRUST_PROXY` 网段时（如云 SLB 在 `100.64.0.0/10`），把它的地址加进 `.env` 的 `TRUST_PROXY`，否则限流会把所有访客当成同一个 IP。
+- 内网用户全部经同一个出口 IP 出去（办公网 NAT）时，可在 `CHAT_RATE_EXEMPT` 填出口 IP 或整个内网段，避免一人刷满、全员 429。
 
 验证：
 
@@ -520,7 +523,9 @@ https://你的域名/api/auth/dingtalk/callback
 | `DATA_DIR` | `server.js` 所在目录 | 运行时数据目录（config/sidebar/sessions/uploads）；Docker 固定 `/data` |
 | `PUBLIC_ORIGIN` | 空 | 钉钉回调使用的固定 HTTPS 地址，如 `https://ai.example.com` |
 | `DINGTALK_APP_KEY` / `DINGTALK_APP_SECRET` / `DINGTALK_CORP_ID` | 空 | 钉钉凭据；`config.json` 对应字段非空时以 `config.json` 为准 |
-| `CHAT_RATE_LIMIT` | `30` | 对话接口每 IP 每分钟请求上限，`0` 关闭 |
+| `CHAT_RATE_WINDOW` | `60` | 对话限流窗口（秒） |
+| `CHAT_RATE_LIMIT` | `120` | 每窗口每 IP 请求上限，`0` 关闭 |
+| `CHAT_RATE_EXEMPT` | 空 | 限流豁免的 IP / CIDR（逗号分隔），用于办公网 NAT 共用出口 IP 场景；豁免只跳过每 IP 计数，`SSE_MAX_CONCURRENT` 仍然生效 |
 | `SSE_MAX_CONCURRENT` | `50` | 全局 SSE 流并发上限，超出返回 429「咨询人数较多」；2核4G 机器可调到 50~100 |
 
 ## 安全说明

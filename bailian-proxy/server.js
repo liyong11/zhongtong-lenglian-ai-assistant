@@ -651,16 +651,45 @@ function clientIp(req) {
 }
 
 // ---------- 对话接口限流：按 IP 滑动窗口，防止第三方页面直接刷对话接口烧百炼配额 ----------
-const RATE_WINDOW_MS = 60 * 1000;
-const RATE_LIMIT = Number(process.env.CHAT_RATE_LIMIT || 30);
+// 窗口与次数都可配：办公网 NAT 后大量客户端共用一个出口 IP，按 IP 计数很容易误伤
+const RATE_WINDOW_MS = Math.max(1, Number(process.env.CHAT_RATE_WINDOW || 60)) * 1000;
+const RATE_LIMIT = Number(process.env.CHAT_RATE_LIMIT || 120);
 const rateBuckets = new Map(); // ip -> 最近请求时间戳
 // 后台鉴权失败计数：仅统计失败，成功登录不受影响
 const adminLoginBuckets = new Map(); // ip -> 失败时间戳数组
 const MAX_CONCURRENT_STREAMS = Math.max(1, Number(process.env.SSE_MAX_CONCURRENT || 50)); // 全局 SSE 并发上限（SSE_MAX_CONCURRENT 可按服务器规格调整），防止高并发撑爆小内存服务器
 let activeStreams = 0;
+
+// 限流豁免：共享出口 IP（公司 NAT、反向代理出口、办公网段）可整体放宽或直接跳过
+// CHAT_RATE_EXEMPT 填 CIDR/IP，命中的请求不计入限流桶（并发上限仍生效）
+const CHAT_RATE_EXEMPT = String(process.env.CHAT_RATE_EXEMPT || '')
+  .split(',')
+  .map((item) => normalizeIp(item).toLowerCase())
+  .filter(Boolean)
+  .map((item) => {
+    const slash = item.indexOf('/');
+    if (slash === -1) return { exact: item, base: null, mask: null };
+    const base = ipToLong(item.slice(0, slash));
+    const bits = Number(item.slice(slash + 1));
+    if (base === null || !Number.isInteger(bits) || bits < 0 || bits > 32) return null;
+    const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+    return { exact: null, base, mask, bits, raw: item };
+  })
+  .filter(Boolean);
+
+function isRateExempt(ip) {
+  if (!CHAT_RATE_EXEMPT.length) return false;
+  const host = normalizeIp(ip).toLowerCase();
+  const long = ipToLong(host);
+  return CHAT_RATE_EXEMPT.some((rule) =>
+    rule.exact !== null ? rule.exact === host : (long !== null && ((long & rule.mask) >>> 0) === (rule.base & rule.mask))
+  );
+}
+
 function tooManyRequests(req) {
   if (!(RATE_LIMIT > 0)) return false;
   const ip = clientIp(req);
+  if (isRateExempt(ip)) return false;
   const now = Date.now();
   if (rateBuckets.size > 10000) {
     for (const [key, list] of rateBuckets) {
@@ -1233,7 +1262,12 @@ server.listen(PORT, () => {
         ? '钉钉登录已启用（管理员 ' + bootAdmins.length + ' 人，其余钉钉用户禁止登录）'
         : '钉钉登录已启用（未配置管理员，登录后请到「人员设置」勾选）'
       : ADMIN_TOKEN ? '已启用 ADMIN_TOKEN' : '未启用（仅建议本地/内网使用）'));
-  console.log('  对话限流 : ' + (RATE_LIMIT > 0 ? '每 IP ' + RATE_LIMIT + ' 次/分钟' : '未启用'));
+  console.log('  对话限流 : ' + (RATE_LIMIT > 0
+    ? '每 IP ' + RATE_LIMIT + ' 次 / ' + (RATE_WINDOW_MS / 1000) + ' 秒'
+    : '未启用'));
+  if (CHAT_RATE_EXEMPT.length) {
+    console.log('  限流豁免 : ' + CHAT_RATE_EXEMPT.map((r) => (r.exact !== null ? r.exact : r.raw)).join(', '));
+  }
   console.log('  后台防爆破: ' + (ADMIN_LOGIN_RATE_LIMIT > 0 ? '每 IP ' + ADMIN_LOGIN_RATE_LIMIT + ' 次失败/分钟' : '未启用'));
   console.log('  可信反代 : ' + TRUST_PROXY);
   console.log('');

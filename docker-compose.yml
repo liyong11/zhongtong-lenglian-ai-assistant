@@ -20,7 +20,12 @@ services:
       # 真正的隔离靠下面 ports 里的「宿主机绑定地址」，不要改这里
       ADMIN_LISTEN: 0.0.0.0
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
-      CHAT_RATE_LIMIT: ${CHAT_RATE_LIMIT:-30}
+      # 业务口限流：窗口秒数 + 每窗口次数，两个都按需调。设 0 表示不限制次数
+      CHAT_RATE_WINDOW: ${CHAT_RATE_WINDOW:-60}
+      CHAT_RATE_LIMIT: ${CHAT_RATE_LIMIT:-120}
+      # 限流豁免网段（逗号分隔 IP / CIDR）。办公网 NAT 后所有客户端共用一个出口 IP，
+      # 把这个出口 IP 或整个内网段填进来，跳过按 IP 计数（SSE 并发总数上限仍然生效）
+      CHAT_RATE_EXEMPT: ${CHAT_RATE_EXEMPT:-}
       ADMIN_LOGIN_RATE_LIMIT: ${ADMIN_LOGIN_RATE_LIMIT:-10}
       SSE_MAX_CONCURRENT: ${SSE_MAX_CONCURRENT:-100}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
