@@ -139,13 +139,44 @@ function loadConfig() {
   return loadJson(CFG_PATH, 'config');
 }
 
+// 模板里的占位符不能当真实配置用。
+// config.example.json 给的 apiKey 是 "sk-你的百炼APIKey"，deploy.sh 首次部署会把它整份
+// 复制成 data/config.json —— 如果只判 `Boolean(cfg.apiKey)`，占位符会被当成「已配置」，
+// /api/ping 报 configured:true、后台显示「已配置」，实际一调就 401，排查方向全被带偏。
+// 所以统一用这个函数判断「可用」，全文件不再直接读 cfg.apiKey 的真假。
+const PLACEHOLDER_PATTERNS = [
+  /你的|你的百炼|填写|替换|改成|请输入|请填写/i,
+  /^(sk-)?x{3,}$/i,
+  /^sk-?$/i,
+  /^<.*>$/,
+];
+function isUsableKey(value) {
+  const s = String(value || '').trim();
+  if (!s) return false;
+  return !PLACEHOLDER_PATTERNS.some((re) => re.test(s));
+}
+function isUsableAppId(value) {
+  const s = String(value || '').trim();
+  if (!s) return false;
+  return !PLACEHOLDER_PATTERNS.some((re) => re.test(s));
+}
+function isUsableModel(value) {
+  const s = String(value || '').trim();
+  if (!s) return false;
+  return !PLACEHOLDER_PATTERNS.some((re) => re.test(s));
+}
+// 配置是否真的能跑：Key 可用 + （appId 或 model）可用
+function configReady(cfg) {
+  return isUsableKey(cfg.apiKey) && (isUsableAppId(cfg.appId) || isUsableModel(cfg.model));
+}
+
 function publicSettings(cfg) {
   return {
-    mode: cfg.appId ? 'app' : 'model',
-    appId: cfg.appId || '',
-    model: cfg.model || '',
+    mode: isUsableAppId(cfg.appId) ? 'app' : 'model',
+    appId: isUsableAppId(cfg.appId) ? cfg.appId : '',
+    model: isUsableModel(cfg.model) ? cfg.model : '',
     systemPrompt: cfg.systemPrompt || '',
-    hasApiKey: Boolean(cfg.apiKey),
+    hasApiKey: isUsableKey(cfg.apiKey),
     allowedDomains: cfg.allowedDomains || '',
     embedToken: cfg.embedToken || ''
   };
@@ -914,10 +945,10 @@ async function handleRequest(req, res) {
     const cfg = loadConfig();
     send(res, 200, {
       success: true,
-      mode: cfg.appId ? 'app' : (cfg.model ? 'model' : 'none'),
-      configured: Boolean(cfg.apiKey && (cfg.appId || cfg.model)),
-      appReady: Boolean(cfg.appId),
-      modelReady: Boolean(cfg.model)
+      mode: isUsableAppId(cfg.appId) ? 'app' : (isUsableModel(cfg.model) ? 'model' : 'none'),
+      configured: configReady(cfg),
+      appReady: isUsableAppId(cfg.appId) && isUsableKey(cfg.apiKey),
+      modelReady: isUsableModel(cfg.model) && isUsableKey(cfg.apiKey)
     });
     return;
   }
@@ -1071,6 +1102,8 @@ async function handleRequest(req, res) {
     const model = cleanText(body.model, 200);
     if (mode === 'app' && !appId) { send(res, 400, { success: false, error: '智能体模式必须填写应用 ID' }); return; }
     if (mode === 'model' && !model) { send(res, 400, { success: false, error: '模型直调模式必须填写模型名称' }); return; }
+    if (mode === 'app' && !isUsableAppId(appId)) { send(res, 400, { success: false, error: '应用 ID 还是模板占位符，请填百炼控制台上真实的应用 ID' }); return; }
+    if (mode === 'model' && !isUsableModel(model)) { send(res, 400, { success: false, error: '模型名还是模板占位符，请填写真实模型名，如 qwen-plus' }); return; }
     cfg.appId = mode === 'app' ? appId : '';
     cfg.model = mode === 'model' ? model : '';
     cfg.systemPrompt = cleanText(body.systemPrompt, 20000);
@@ -1078,6 +1111,11 @@ async function handleRequest(req, res) {
     if (body.allowedDomains !== undefined) cfg.allowedDomains = cleanText(body.allowedDomains, 2000);
     if (body.embedToken !== undefined) cfg.embedToken = cleanText(body.embedToken, 100);
     const apiKey = cleanText(body.apiKey, 500);
+    // 占位符直接拒掉：否则用户以为保存成功，实际调用报 401，排查方向全错
+    if (apiKey && !isUsableKey(apiKey)) {
+      send(res, 400, { success: false, error: '这看起来还是模板里的占位符，请填写真实的百炼 API Key（sk- 开头）' });
+      return;
+    }
     if (apiKey) cfg.apiKey = apiKey;
     if (body.clearApiKey === true) cfg.apiKey = '';
     try {
@@ -1213,7 +1251,9 @@ async function handleRequest(req, res) {
     writeSse(res, 'ready', { mode: mode });
     console.log('[chat] 收到提问 (' + mode + '):', prompt.slice(0, 120).replace(/\s+/g, ' '));
     try {
-      if (!cfg.apiKey) throw new Error('未配置 API Key，请在管理后台或 bailian-proxy/config.json 中填写 apiKey');
+      if (!isUsableKey(cfg.apiKey)) {
+        throw new Error('未配置有效的 API Key，请打开管理后台「模型设置」填写真实 Key（模板里的 sk-你的百炼APIKey 是占位符，不能直接用）');
+      }
       if (mode === 'app') {
         await callAppStream(cfg, String(prompt).slice(0, 4000), body.session_id || null, res);
       } else if (mode === 'model') {
@@ -1238,8 +1278,8 @@ async function handleRequest(req, res) {
   if (req.method === 'POST' && req.url.split('?')[0] === '/api/chat') {
     if (tooManyRequests(req)) { send(res, 429, { success: false, error: '请求过于频繁，请稍后再试' }); return; }
     const cfg = loadConfig();
-    if (!cfg.apiKey) {
-      send(res, 200, { success: false, error: '未配置 API Key，请在 bailian-proxy/config.json 中填写 apiKey' });
+    if (!isUsableKey(cfg.apiKey)) {
+      send(res, 200, { success: false, error: '未配置有效的 API Key，请在管理后台「模型设置」填写真实 Key' });
       return;
     }
     let body;
@@ -1381,7 +1421,11 @@ server.listen(PORT, () => {
     : 'http://localhost:' + PORT + '/admin'));
   console.log('  嵌入脚本 : http://localhost:' + PORT + '/embed.js');
   console.log('  接入模式 : ' + mode);
-  console.log('  Key 状态 : ' + (cfg.apiKey ? '已配置' : '未配置'));
+  console.log('  Key 状态 : ' + (isUsableKey(cfg.apiKey)
+    ? '已配置'
+    : cfg.apiKey
+      ? '是占位符（请到后台填真实 Key）'
+      : '未配置'));
   console.log('  ─────────────────────────────────────────');
   const bootCfg = loadConfig();
   const bootAdmins = (Array.isArray(loadSidebar().staff) ? loadSidebar().staff : []).filter((s) => s && s.isAdmin);

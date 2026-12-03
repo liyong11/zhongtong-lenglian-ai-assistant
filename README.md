@@ -24,275 +24,214 @@ pnpm start          # 启动代理，默认端口 8787（PORT 环境变量可覆
 
 开发模式：`pnpm dev`（Vite 5173，`/api` 自动代理到 8787，需同时跑 `pnpm dev:server`）。
 
-## 部署（Docker，双端口隔离）
+## 我要做什么？
 
-**核心设计：业务面与管理面分端口，管理面从网络层隔离。**
+| 你的情况 | 看这里 |
+| --- | --- |
+| 第一次部署到服务器 | [部署](#部署) → 路线 A（脚本）或路线 B（手工） |
+| 部署完了，要填 Key、开后台 | [上线后配置](#上线后配置都在后台做) —— **Key 在后台填，不用改文件** |
+| 要配 nginx / HTTPS | [配 nginx（双入口）](#配-nginx双入口) |
+| 要配钉钉扫码登录 | [配钉钉登录](#3-配钉钉登录可选) |
+| 升级、备份、出问题了 | [日常运维](#日常运维) |
+| 想改限流、超时、体积上限 | [环境变量](#环境变量) |
+| 在本地开发调试 | 上面的快速开始就够了 |
 
-一个 app 容器同时监听两个端口：
+## 部署
 
-| 端口 | 承载 | 建议暴露范围 |
+### 先看懂这张图（30 秒）
+
+一个容器、两个端口、一份数据：
+
+```
+访客  → 443  HTTPS（业务域名）  → app:8787  气泡、embed.js、对话接口
+管理员 → 8443 HTTPS（内网域名）  → app:8788  后台、登录、配置
+                                     └→ ./data（config、sidebar、sessions、uploads）
+```
+
+| 端口 | 承载 | 暴露范围 |
 | --- | --- | --- |
-| `8787`（业务口） | 气泡页 `/`、`/embed.js`、`/api/chat/stream`、`/api/ping`、`/api/sidebar`(GET)、`/uploads/*` | 公网 |
-| `8788`（管理口） | `/admin`、`/login`、`/api/admin/*`、`/api/auth/*`、`/api/upload`、`/api/sidebar`(POST) | **仅内网 / 只绑宿主回环** |
+| `8787` 业务口 | `/`、`/embed.js`、`/api/chat/stream`、`/api/ping`、`/api/sidebar`(GET)、`/uploads/*` | 公网 |
+| `8788` 管理口 | `/admin`、`/login`、`/api/admin/*`、`/api/auth/*`、`/api/upload`、`/api/sidebar`(POST) | **仅内网 / 只绑回环** |
 
-```
-访客 → 443 HTTPS（公网域名）→ app:8787（气泡、embed.js、对话）
-管理员 → 8443 HTTPS（内网域名）→ app:8788（后台、登录、配置）
-                                    └→ /data（config、sidebar、sessions、uploads）
-```
+三条必须知道的行为：
 
-关键行为：
+1. **管理口开启后，业务口访问 `/admin`、`/api/admin/*`、`/api/auth/*` 一律 404** —— 是路由层不给，不是靠鉴权兜底。nginx 配错了也不会漏。
+2. **管理口默认绑 `127.0.0.1`**，只有宿主机上的 nginx 能转发进来，公网扫描器打不到 8788。
+3. 开了管理口却没有任何鉴权（无 token、无钉钉）时，**服务直接启动失败**，不会裸奔。
 
-- **管理口开启后，业务口访问 `/admin`、`/api/admin/*`、`/api/auth/*` 一律返回 404**，不是靠应用鉴权兜底，而是路由层直接不给。
-- 管理口默认绑 `127.0.0.1`，只有宿主机上的反代能转发进来，**公网扫描器打不到 8788**。
-- 两份数据共用一个 `data/` 卷，不会出现配置分裂。
-- 只配 `ADMIN_TOKEN` 或只配钉钉、管理口开启时缺鉴权，**服务会直接启动失败并提示**，防止裸奔。
+> 钉钉扫码的回调走**管理员浏览器**，不是服务器出网，所以管理口要能让管理员访问到。管理员都在内网 → 管理口只开内网；要在外网登录后台 → 管理口也得有 HTTPS 域名。
 
-> 钉钉扫码回调要求 HTTPS 域名，且回调走**管理员浏览器**（不是服务器出网），所以管理口需让管理员能访问。若管理员不出内网，直接用 `ADMIN_TOKEN`，不启用钉钉；若要在外网登录后台，则管理口也要有公网可达的 HTTPS 域名。
+---
 
-### 一键脚本（推荐）
+### 路线 A：脚本部署（推荐，5 分钟）
 
-不想手工敲下面十几步，直接用仓库根目录的 `deploy.sh`：
+仓库根目录的 `deploy.sh` 把下面「路线 B」的十几条命令都包好了。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/liyong11/zhongtong-lenglian-ai-assistant/main/deploy.sh -o deploy.sh
 chmod +x deploy.sh
-vi deploy.sh      # 只改顶部 INSTALL_DIR / APP_BIND 等几个变量
+vi deploy.sh      # 只改顶部参数区，见下表
 sudo ./deploy.sh
 ```
+
+**需要改的只有这几个变量**（脚本顶部有注释，`#` 后面就是说明）：
+
+| 变量 | 改成什么 | 说明 |
+| --- | --- | --- |
+| `INSTALL_DIR` | `/opt/zto-ai-assistant` | 部署目录，代码 + `data/` + `.env` 都在这 |
+| `APP_BIND` | `127.0.0.1` | 前面有同机 nginx 就绑回环；nginx 在**别的机器**上则保持 `0.0.0.0` |
+| `PUBLIC_SCHEME` | `https` 或留空 | 浏览器访问的是 https 就填 `https`。**只填协议，不填域名**。理由见下节 |
+| `ADMIN_NO_AUTH` | `1` | 你要「打开 `/admin` 直接进、自己配」，就保持 `1`（前提：管理口只在内网可达） |
+| `DINGTALK_*` | 按需 | 配了就走钉钉登录；不配就靠 `ADMIN_NO_AUTH=1` 或 `ADMIN_TOKEN` |
+
+其余参数（限流、超时、体积上限）都有合理默认值，先不用管。
+
+脚本会做这些事：拉代码（git 失败自动回落 tarball）→ 生成 600 权限的 `.env` → `chown 1000:1000 data` → 构建前拦住「必然启动失败」的组合 → 构建 → 启动 → 健康检查 → **端口隔离自检** → 回显生效参数。
+
+常用模式：
 
 | 命令 | 用途 |
 | --- | --- |
 | `sudo ./deploy.sh` | 首次部署；已部署则更新代码 + 重建 |
-| `sudo ./deploy.sh --config-only` | 只重建容器，**改完 `.env` 用这个** |
+| `sudo ./deploy.sh --config-only` | **改完 `.env` 用这个**，只重建容器 |
 | `sudo ./deploy.sh --upgrade` | 拉最新代码 + 重建镜像 + 重启 |
 | `sudo ./deploy.sh --reset` | 删容器和镜像后全量重建（`data/` 保留） |
 
-脚本包含：拉代码（git 失败自动回落 tarball）、生成 `.env`（600 权限）、自动 `chown 1000:1000 data`、构建前拦住必然启动失败的鉴权组合、健康检查、端口隔离自检。
+> **改 `.env` 一律用 `--config-only` 或 `docker compose up -d`。** `docker compose restart` 不重读 `.env`，这是最常见的"我明明改了却不生效"。
 
-**所有可调参数都在 `.env` 里，改完 `docker compose up -d` 就行，不用改代码、不用重新 build。**
+---
 
-### 0. 准备清单
+### 路线 B：手工部署
 
-- 一台 Linux 服务器（Ubuntu 22.04/24.04，2 核 4G 起），能 SSH 登录
-- 业务域名（如 `ai.example.com`）；需要外网访问后台时再准备管理域名（如 `admin.example.com`）
-- 钉钉企业内部应用的 `AppKey` / `AppSecret` / 企业 `CorpId`（可选，纯内网用 token 即可）
-- 百炼 `apiKey`，以及智能体应用 `appId`（或模型名 `model`）
-- 安全组/防火墙放行 `22`、`80`、`443`；**`8787` 与 `8788` 都不对公网放行**，只给本机反代用
+不想用脚本，或者要改部署方式，按这五步走。
 
-下面命令默认以 `root` 执行；用普通用户时自行加 `sudo`。先设变量：
+**前提**：Linux 服务器（Ubuntu 22.04+，2 核 4G 起）；安全组放行 `22`/`80`/`443`，**`8787` 和 `8788` 都不要对公网放行**。
 
 ```bash
 export APP_DIR=/opt/ai-assistant
-export DOMAIN=ai.example.com           # 业务域名
-export ADMIN_DOMAIN=admin.example.com  # 管理域名（仅外网访问后台时需要）
+export DOMAIN=ai.example.com           # 业务域名（nginx 上用，本服务不需要）
+export ADMIN_DOMAIN=admin.example.com  # 管理域名，仅外网访问后台时需要
 ```
 
-### 1. 安装 Docker
+#### 1. 装 Docker
 
 ```bash
-apt update
-apt install -y git curl
+apt update && apt install -y git curl
 curl -fsSL https://get.docker.com | sh -s -- --mirror Aliyun
 systemctl enable --now docker
-docker --version
-docker compose version
+docker --version && docker compose version
 ```
 
-两条版本命令都有输出即可。`docker compose` 报不存在时：`apt install -y docker-compose-plugin`。
+`docker compose` 报不存在：`apt install -y docker-compose-plugin`。
 
-### 2. 拉代码
+#### 2. 拉代码
 
 ```bash
 git clone https://github.com/liyong11/zhongtong-lenglian-ai-assistant.git "$APP_DIR"
 cd "$APP_DIR"
 ```
 
-目录已存在时改成 `cd "$APP_DIR" && git pull`。
-
-### 3. 配置 .env
+#### 3. 写 `.env`
 
 ```bash
 cp .env.example .env
+chmod 600 .env
 vi .env
 ```
 
-按实际填写：
+**最少只改这几行**，其余留默认：
 
-```dotenv
-# 业务口
+```bash
 APP_PORT=8787
-APP_BIND=127.0.0.1                 # 只给本机反代；直接 HTTP 调试时可临时 0.0.0.0
+APP_BIND=127.0.0.1          # 同机 nginx → 回环；nginx 在别的机器 → 0.0.0.0
 
-# 管理口（双端口隔离的关键）
 ADMIN_PORT=8788
-ADMIN_BIND=127.0.0.1               # 只绑宿主回环，公网不可达；内网其他机器要直连改成具体内网网卡 IP
+ADMIN_BIND=127.0.0.1        # 保持回环最安全，公网不可达
 
-# 对外域名：不用填。本服务是纯后端，域名由前面的 nginx 决定，
-# 需要域名的地方（如钉钉回调）会按 nginx 传的 Host / X-Forwarded-Host 自动推导
-PUBLIC_ORIGIN=
+PUBLIC_SCHEME=https         # 浏览器访问 https 就填 https（只填协议，不填域名）
 
-# 外部访问协议：入口是 https 就填 https（只填协议，不填域名）。
-# nginx 标准模板只传 Host/X-Real-IP/X-Forwarded-For，不带协议信息，
-# 不填这一行钉钉回调会按 http 推导，报 redirect_uri 不匹配
-PUBLIC_SCHEME=https
-
-# 免鉴权：1 = 打开 /admin 直接进，进后台自行配置（仅限管理口只在内网可达时使用）
-ADMIN_NO_AUTH=1
-
-# 过渡用：钉钉还没配好时用令牌进后台；钉钉登录生效后可留空
-ADMIN_TOKEN=
-
-DINGTALK_APP_KEY=dingxxxx
-DINGTALK_APP_SECRET=xxxx
-DINGTALK_CORP_ID=dingxxxx
+ADMIN_NO_AUTH=1             # 打开 /admin 直接进，自行配置（管理口仅内网时用）
+ADMIN_TOKEN=                # 不用钉钉又不想免鉴权时，填个随机串
 ```
 
-- `ADMIN_PORT` 设了就启用双端口：业务口不再响应 `/admin`、`/api/admin/*`、`/api/auth/*`。
-- `ADMIN_BIND` 是**宿主机侧**绑定地址，`127.0.0.1` 表示只有本机反代能进。容器内监听地址固定 `0.0.0.0`（compose 里的 `ADMIN_LISTEN`），不用改。
-- `PUBLIC_ORIGIN` **选填，一般不用填**。本服务是纯后端，域名归前面的 nginx 管：钉钉回调地址按请求头 `Host` / `X-Forwarded-Host` 动态推导。只有反代不透传 `Host` 这类异常情况才需要手动固定，如 `https://ai.example.com`。
-- `PUBLIC_SCHEME` **入口是 HTTPS 时填 `https`**。只填协议、不填域名。用途仅两处：拼钉钉回调的绝对地址、决定会话 Cookie 是否加 `Secure`。nginx 用标准模板（不传 `X-Forwarded-Proto`）时，这一行就是协议的唯一来源，不填会导致钉钉报 `redirect_uri` 不匹配。入口是纯 HTTP 时留空即可。
-- `ADMIN_NO_AUTH=1`：**免鉴权模式**，打开 `/admin` 直接进，进后台自行配置。仅在管理口只在内网可达（绑回环 + 内网 nginx + 内网域名）时使用；默认 `0` 关闭。
-- `ADMIN_TOKEN` 只在钉钉配好之前过渡用。**钉钉生效后留空即可**。
-- 若 `ADMIN_NO_AUTH=0`（默认）且钉钉和 token 都为空又开了管理口，**服务会直接启动失败**，不会裸奔。
-- `ADMIN_LOGIN_RATE_LIMIT`（默认 10）：每 IP 每分钟后台鉴权失败上限，防暴力破解。
-- `CHAT_RATE_WINDOW`（默认 60 秒）+ `CHAT_RATE_LIMIT`（默认 120）：业务口对话接口的限流窗口与次数，都按 IP 计。`CHAT_RATE_LIMIT=0` 关闭次数限制。
-- `CHAT_RATE_EXEMPT`（默认空）：限流豁免，逗号分隔 IP 或 CIDR，如 `1.2.3.4,10.0.0.0/8`。**办公网 NAT 场景必看**：所有人共用出口 IP 时会一起消耗同一个桶，把出口 IP 填进来即可跳过按 IP 计数（`SSE_MAX_CONCURRENT` 的总量保护仍然生效）。
-- `TRUST_PROXY`（默认本机 + RFC1918 内网）：只有来自这些地址的请求才采信 `X-Forwarded-For`。反代与容器同机时默认值已覆盖，**无需修改**；反代在别的网段（如云 SLB `100.64.0.0/10`）时才需追加，否则限流会把所有人当成同一个 IP。
+**关于 `PUBLIC_SCHEME`**：这是唯一一个"看起来多余但必须配"的变量。
 
-```bash
-chmod 600 .env
-```
+nginx 传的 `Host` 是 `ai.example.com`，**不带端口也不带协议**。但钉钉扫码要回一个绝对回调地址，`http://` 和 `https://` 差一个字母就报 `redirect_uri` 不匹配。所以后端必须知道协议。它只影响两件事：拼回调地址、Cookie 是否加 `Secure`，**不参与路由和限流**。
 
-### 4. 首次配置
+不填的后果：启动日志会打 `回调地址按 http 推导` 警告，扫码失败。
 
-```bash
-mkdir -p data
-cp bailian-proxy/config.example.json data/config.json
-chmod 600 data/config.json
-vi data/config.json
-```
+**关于钉钉凭据**：配了就填 `DINGTALK_APP_KEY` / `DINGTALK_APP_SECRET` / `DINGTALK_CORP_ID`，后台强制钉钉登录。不配就走 `ADMIN_TOKEN` 或 `ADMIN_NO_AUTH=1`。
 
-最少改成这样（JSON 不能写注释）：
-
-```json
-{
-  "apiKey": "sk-你的百炼APIKey",
-  "appId": "你的智能体应用ID",
-  "model": "",
-  "systemPrompt": "你是中通冷链订单管理系统的智能助理「小冷」……",
-  "adminUsers": []
-}
-```
-
-- `appId` 与 `model` 二选一：用百炼智能体应用就填 `appId`、`model` 留空；直调模型就 `appId` 留空、`model` 填如 `qwen-plus`。
-- 钉钉凭据不写进 `config.json`，全部放 `.env`。
-- 检查 JSON 合法性：`python3 -m json.tool data/config.json >/dev/null && echo OK`。
-
-关键一步：容器内进程 uid 是 `1000`，数据目录必须让它可写：
-
-```bash
-chown -R 1000:1000 data
-chmod 600 data/config.json
-```
-
-### 5. 启动
+#### 4. 启动
 
 ```bash
 docker compose up -d --build
 ```
 
-首次要构建前端镜像，约 2~5 分钟。看状态和日志：
+首次构建前端约 2~5 分钟。看状态：
 
 ```bash
 docker compose ps                    # app 应为 healthy
-docker compose logs -f app           # Ctrl+C 退出日志
+docker compose logs -f app           # 启动横幅会回显所有生效参数
 ```
 
-改 `.env` 或 `docker-compose.yml` 后要让容器重建才生效：`docker compose up -d`。
+启动横幅长这样，**照着核对一遍就知道 `.env` 有没有被读到**：
 
-容器时区已固定为 `Asia/Shanghai`，值班日期不会因为服务器时区跑偏。
-
-### 6. 本机验证
-
-**先验证双端口隔离是否生效**（这是本次改造的核心，务必逐条过）：
-
-```bash
-# 业务口：正常页面与接口
-curl -s -o /dev/null -w 'GET /                    -> %{http_code}\n' http://127.0.0.1:8787/
-curl -s -o /dev/null -w 'GET /embed.js            -> %{http_code}\n' http://127.0.0.1:8787/embed.js
-curl -s -o /dev/null -w 'GET /api/ping            -> %{http_code}\n' http://127.0.0.1:8787/api/ping
-
-# 业务口访问后台路径：必须全部 404（隔离生效）
-curl -s -o /dev/null -w 'GET /admin               -> %{http_code}\n' http://127.0.0.1:8787/admin
-curl -s -o /dev/null -w 'GET /api/admin/settings  -> %{http_code}\n' http://127.0.0.1:8787/api/admin/settings
-curl -s -o /dev/null -w 'GET /api/auth/me         -> %{http_code}\n' http://127.0.0.1:8787/api/auth/me
-
-# 管理口：页面正常，接口需鉴权
-curl -s -o /dev/null -w 'GET :8788/admin          -> %{http_code}\n' http://127.0.0.1:8788/admin
-curl -s -o /dev/null -w 'no token (expect 401)    -> %{http_code}\n' http://127.0.0.1:8788/api/admin/settings
-curl -s -o /dev/null -w 'with token (expect 200)  -> %{http_code}\n' \
-  -H "X-Admin-Token: $ADMIN_TOKEN" http://127.0.0.1:8788/api/admin/settings
+```
+  管理后台 : http://localhost:8788/admin（公共端口已屏蔽）
+  管理鉴权 : 已关闭（ADMIN_NO_AUTH=1，仅限内网可达）
+  外部协议 : https（PUBLIC_SCHEME 强制）
+  对话限流 : 每 IP 120 次 / 60 秒
+  可信反代 : 127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16
 ```
 
-预期：**业务口 `/admin` 等路径全 404，管理口未带令牌 401、带令牌 200**。任一不符说明 `ADMIN_PORT` 没生效。
+#### 5. 本机验证
 
 ```bash
-curl -sS http://127.0.0.1:8787/api/ping
-# 期望：{"success":true,"mode":"app","configured":true,...}
-```
+# 业务口：页面与接口正常
+curl -s -o /dev/null -w 'GET /             -> %{http_code}\n' http://127.0.0.1:8787/
+curl -s -o /dev/null -w 'GET /api/ping     -> %{http_code}\n' http://127.0.0.1:8787/api/ping
 
-`configured` 为 `false` 说明 `data/config.json` 的 `apiKey`、`appId`/`model` 没填对。
+# 业务口访问后台路径：必须全 404（隔离生效）
+curl -s -o /dev/null -w 'GET /admin        -> %{http_code}\n' http://127.0.0.1:8787/admin
+curl -s -o /dev/null -w 'GET /api/admin/*  -> %{http_code}\n' http://127.0.0.1:8787/api/admin/settings
 
-再实测一次流式：
+# 管理口：页面 200
+curl -s -o /dev/null -w 'GET :8788/admin   -> %{http_code}\n' http://127.0.0.1:8788/admin
 
-```bash
-curl -N -X POST http://127.0.0.1:8787/api/chat/stream \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt":"你好"}'
-```
-
-应先出现 `event: ready`，随后陆续输出 `data:` 片段。
-
-确认 8788 只监听在回环（Docker 下应为 `127.0.0.1:8788->8788/tcp`，不应出现 `0.0.0.0:8788`）：
-
-```bash
-docker compose ps
+# 确认 8788 只监听回环（不应出现 0.0.0.0:8788）
 ss -lntp | grep 8788
 ```
 
-### 7. HTTPS 反向代理（双入口）
+**期望：业务口 `/admin` 全 404，管理口 200，`ss` 显示 `127.0.0.1:8788`。** 任一不符说明 `ADMIN_PORT` 没生效。
 
-服务器没有现成 nginx/网关时：
+> 此时 `/api/ping` 里 `configured` 还是 `false` —— 正常，Key 要去后台填，见下一节。
 
-```bash
-apt install -y nginx certbot python3-certbot-nginx
+---
+
+### 配 nginx（双入口）
+
+已有 HTTPS 网关就把下面两组规则搬过去，注意三件事：转发头、`/api/chat/stream` 关缓冲、管理口只对内网。
+
+**每个 `location` 转发三个头**：
+
+```nginx
+proxy_set_header Host              $host;                        # 域名 → 钉钉回调
+proxy_set_header X-Real-IP         $remote_addr;                 # 真实IP → 限流分桶（必需）
+proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;   # 链路回溯
 ```
 
-**两个 server 块：公网只进业务口，管理口只对内网开放。** 新建 `/etc/nginx/sites-available/ai-assistant.conf`：
+> 这三个就够，**不需要 `X-Forwarded-Proto`**。协议由 `.env` 的 `PUBLIC_SCHEME` 指定，不用动模板。
+> 哪天模板里加上了 `X-Forwarded-Proto`，把 `PUBLIC_SCHEME` 删掉即可，代码会自动优先用请求头。
 
-> **必须转发的三个头**（每个 `location` 都要有）：
->
-> ```nginx
-> proxy_set_header Host              $host;                        # 域名，钉钉回调要用
-> proxy_set_header X-Real-IP         $remote_addr;                 # 真实客户端 IP，限流分桶要用
-> proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;   # 链路回溯
-> ```
->
-> **这三个头就够了，不需要 `X-Forwarded-Proto`。** 但协议这件事绕不开：后端必须知道浏览器地址栏是 `http` 还是 `https`，因为钉钉回调要拼一个绝对地址。
-> `$host` 不带端口，三个头里没有任何协议线索，所以入口是 HTTPS 时，**在 `.env` 里加一行即可**：
->
-> ```bash
-> PUBLIC_SCHEME=https        # 只填协议，不用填域名
-> ```
->
-> 不加会怎样：回调地址按 `http://` 推导，钉钉扫码报 `redirect_uri` 不匹配；Cookie 也少一层 `Secure`。启动时会打印警告，不会静默。
->
-> 服务端的协议识别顺序（前一个命中就停止）：`PUBLIC_SCHEME` → `X-Forwarded-Proto` → `X-Forwarded-Ssl` / `X-Url-Scheme` → `Host` 带 `:443` → `PUBLIC_ORIGIN` 是 https → 直连 TLS → 兜底 `http`。
->
-> 哪天你们的 nginx 模板加上了 `X-Forwarded-Proto`，`PUBLIC_SCHEME` 就可以撤掉，代码会自动优先用请求头。
->
-> `X-Forwarded-Host` 不是必需的（有 `Host` 就够），但一起带上无害，可作兼容。
+**缺了会怎样**：
+
+| 缺 | 后果 |
+| --- | --- |
+| `X-Real-IP` | 限流退化成按 nginx IP 计数，全公司共用一个桶，一人刷满全员 429 |
+| `Host` | 钉钉回调推不出域名，日志报 `推导不出回调域名` |
+
+完整配置：
 
 ```nginx
 # ---------- 入口 A：公网，只放业务面 ----------
@@ -301,20 +240,18 @@ server {
     server_name ai.example.com;
     client_max_body_size 10m;
 
-    # 后台路径在公网入口直接拒绝，双保险（应用层已返回 404，这里再挡一层）
+    # 双保险：应用层已 404，这里再挡一层
     location ^~ /admin      { deny all; }
     location ^~ /api/admin  { deny all; }
     location ^~ /api/auth   { deny all; }
     location ^~ /api/upload { deny all; }
 
-    # SSE 流式对话：关缓冲、拉长读超时
+    # SSE 流式对话：必须关缓冲、拉长读超时
     location = /api/chat/stream {
         proxy_pass http://127.0.0.1:8787;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-Host $host;
-        # proxy_set_header X-Forwarded-Proto $scheme;   # 选配：不加也行，用 .env 的 PUBLIC_SCHEME 代替
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header Connection "";
         proxy_buffering off;
@@ -327,8 +264,6 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-Host $host;
-        # proxy_set_header X-Forwarded-Proto $scheme;   # 选配：不加也行，用 .env 的 PUBLIC_SCHEME 代替
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_read_timeout 120s;
     }
@@ -342,7 +277,7 @@ server {
     ssl_certificate     /etc/nginx/cert/admin.fullchain.pem;
     ssl_certificate_key /etc/nginx/cert/admin.privkey.pem;
 
-    # 只允许公司网段 / 办公出口 IP 访问
+    # 只允许公司网段 / 办公出口 IP
     allow 10.0.0.0/8;
     allow 172.16.0.0/12;
     allow 192.168.0.0/16;
@@ -354,8 +289,6 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-Host $host;
-        # proxy_set_header X-Forwarded-Proto $scheme;   # 选配：不加也行，用 .env 的 PUBLIC_SCHEME 代替
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_read_timeout 120s;
     }
@@ -365,61 +298,93 @@ server {
 ```bash
 ln -s /etc/nginx/sites-available/ai-assistant.conf /etc/nginx/sites-enabled/
 nginx -t && systemctl reload nginx
-
-# 业务域名签证书
-certbot --nginx -d "$DOMAIN" --redirect
-# 管理域名（若走公网 DNS）单独签
-certbot certonly --nginx -d "$ADMIN_DOMAIN"
+certbot --nginx -d "$DOMAIN" --redirect          # 业务域名
+certbot certonly --nginx -d "$ADMIN_DOMAIN"      # 管理域名（走公网 DNS 时）
 ```
 
-要点：
+两个容易忽略的点：
 
-- **`location ^~ /admin { deny all; }` 是双保险**，不是唯一防线。真正的隔离靠应用层 `ADMIN_PORT`——即使 nginx 配错，8787 上也没有 `/admin` 路由。
-- 管理入口若只在内网用，可直接 `listen 8443 ssl` + 自签证书，不申请公网证书。
-- 公司已有 HTTPS 网关时，把同样两组规则搬过去；`/api/chat/stream` 必须 `proxy_buffering off`、`proxy_read_timeout 300s`。
-- 反代不在默认 `TRUST_PROXY` 网段时（如云 SLB 在 `100.64.0.0/10`），把它的地址加进 `.env` 的 `TRUST_PROXY`，否则限流会把所有访客当成同一个 IP。
-- 内网用户全部经同一个出口 IP 出去（办公网 NAT）时，可在 `CHAT_RATE_EXEMPT` 填出口 IP 或整个内网段，避免一人刷满、全员 429。
+- **反代在别的服务器上**（不是同机）：只要那台的 IP 落在 `10.x` / `172.16-31.x` / `192.168.x`，`TRUST_PROXY` 默认值就覆盖了，**不用改**。跨到云 SLB（`100.64.0.0/10`）之类才需要往 `.env` 追加。
+- **办公网 NAT**：所有人共用出口 IP 会一起消耗同一个限流桶。把出口 IP 或整段内网填进 `CHAT_RATE_EXEMPT`，如 `CHAT_RATE_EXEMPT=1.2.3.4,10.0.0.0/8`（只跳过每 IP 计数，`SSE_MAX_CONCURRENT` 总量保护仍生效）。
 
 验证：
 
 ```bash
-# 公网入口：业务通、后台被挡
 curl -fsS "https://$DOMAIN/api/ping"
-curl -s -o /dev/null -w 'public /admin -> %{http_code}\n' "https://$DOMAIN/admin"   # 期望 403
-
-# 内网入口：后台可访问
-curl -s -o /dev/null -w 'admin /admin  -> %{http_code}\n' "https://$ADMIN_DOMAIN:8443/admin"  # 期望 200
+curl -s -o /dev/null -w 'public /admin -> %{http_code}\n' "https://$DOMAIN/admin"              # 期望 403
+curl -s -o /dev/null -w 'admin  /admin -> %{http_code}\n' "https://$ADMIN_DOMAIN:8443/admin"   # 期望 200
 ```
 
-### 8. 钉钉登录
+---
 
-1. 钉钉开放平台创建企业内部应用，拿到 `AppKey`、`AppSecret`、企业 `CorpId`，填进 `.env` 的 `DINGTALK_APP_KEY` / `DINGTALK_APP_SECRET` / `DINGTALK_CORP_ID`。
-2. 「登录与分享」→ 授权回调地址填：`https://$DOMAIN/api/auth/dingtalk/callback`，其中 `$DOMAIN` 就是你 nginx 上的域名。服务端会按 `Host` / `X-Forwarded-Host` 自动推导出同一个地址，所以 `.env` 里**不需要**再写一遍域名。
-3. 「安全设置」→ 服务器出口 IP：填服务器公网出口 IP（容器走宿主机 NAT）：
+## 上线后配置（都在后台做）
+
+**部署完不用改任何文件，剩下的事全部在 `/admin` 里点。**
+
+打开 `https://你的管理域名:8443/admin`（或内网直连 `http://127.0.0.1:8788/admin`）：
+
+- `ADMIN_NO_AUTH=1` → 直接进
+- 配了 `ADMIN_TOKEN` → 输入令牌
+- 配了钉钉 → 扫码（钉钉客户端内自动免登）
+
+### 1. 填大模型 Key（必做）
+
+**后台 →「模型设置」**，一次填三样：
+
+| 字段 | 填什么 |
+| --- | --- |
+| 接入模式 | 用百炼智能体应用选「智能体」（推荐，支持云端多轮记忆 + 人设/知识库）；直调模型选「模型直调」 |
+| 应用 ID / 模型名 | 智能体：百炼控制台的应用 ID；直调：如 `qwen-plus` |
+| API Key | `sk-` 开头的百炼 Key |
+
+保存后刷新页面，`/api/ping` 的 `configured` 会变成 `true`：
+
+```bash
+curl -s http://127.0.0.1:8787/api/ping
+# {"success":true,"mode":"app","configured":true,...}
+```
+
+> **Key 存在 `data/config.json`，只在服务端，不下发前端。** 后台输入框是密码框，显示「已配置，留空保持不变」时留空保存即可，不会覆盖已有 Key。
+>
+> **不用手工编辑 `config.json`。** 但要注意：`deploy.sh` 首次部署会从模板复制一份，里面的 `sk-你的百炼APIKey` 是**占位符**。系统会把它识别为"未配置"（启动日志显示 `Key 状态: 是占位符`），必须去后台换成真实 Key。直接拿占位符去调接口会 401。
+
+### 2. 勾管理员
+
+后台 →「人员设置」→ 勾选「管理员」并保存。
+
+> ⚠️ **上线前必须做。** 配了钉钉但一个管理员都没勾选时，企业内所有登录用户都能进后台（这是为了首次引导）。勾完之后按钉钉 userId 精确匹配，改名或钉钉号填错都不影响。
+
+### 3. 配钉钉登录（可选）
+
+不用钉钉就跳过，用 `ADMIN_TOKEN` 或 `ADMIN_NO_AUTH=1`。
+
+要配的话，四步：
+
+1. **钉钉开放平台** → 创建企业内部应用 → 拿 `AppKey`、`AppSecret`、企业 `CorpId`，填进 `.env` 三个 `DINGTALK_*`，然后 `docker compose up -d`。
+2. **「登录与分享」→ 授权回调地址**填：
+   ```
+   https://你的业务域名/api/auth/dingtalk/callback
+   ```
+   服务端按 `Host` 自动推导同一个地址，`.env` 里不用再写一遍域名。
+3. **「安全设置」→ 服务器出口 IP** 填服务器公网出口 IP（容器走宿主机 NAT）：
    ```bash
    curl -s ifconfig.me
    ```
    不填会报 `60020 访问ip不在白名单之中`。
-4. 开通通讯录读取相关权限并发布应用版本，否则扫码后拿不到用户信息。
-5. 让配置生效：`docker compose up -d`。
-6. 打开 `https://$DOMAIN/admin`，用钉钉扫码登录。第一次登录后立刻到「人员设置」勾选管理员并保存。
+4. **开通通讯录读取权限**并发布应用版本，否则扫码后拿不到用户信息。
 
-⚠️ 钉钉已配但「人员设置」里一个管理员都没勾选时，**企业内所有登录用户都能进后台**（用于首次引导）。上线前必须完成管理员勾选，或者先在 `data/config.json` 的 `adminUsers` 里填好管理员钉钉 userId。
+配好确认能扫码登录后，把 `.env` 的 `ADMIN_TOKEN` 留空，`docker compose up -d`。之后后台只认钉钉。
 
-确认钉钉登录正常后，把 `.env` 里的 `ADMIN_TOKEN` 留空，再 `docker compose up -d`。之后后台只认钉钉登录，不再需要 token。
+### 4. 其余配置
 
-### 9. 后台初始化
+同样在后台点：机器人形象（名称/头像）、值班表、下载汇总、常见问题、人员。
 
-打开 `https://$DOMAIN/admin`：
+- 要限制嵌入站点 → 填「允许嵌入域名」
+- 要给嵌入加口令 → 设「嵌入口令」
 
-- 钉钉登录生效时直接扫码；未配钉钉时输入 `ADMIN_TOKEN`。
-- 第一次登录后立刻到「人员设置」勾选管理员并保存。
-- 依次配置：机器人形象（名称/头像）、值班表、下载汇总、常见问题、人员。
-- 需要限制嵌入站点时填「允许嵌入域名」；需要口令时设「嵌入口令」。
+所有后台改动都写进 `data/`，重启和重新构建都不丢。
 
-所有后台修改都写进 `data/` 目录，重启/重新构建不丢。
-
-### 10. 嵌入第三方页面
+### 5. 嵌入到第三方页面
 
 在对方页面 `</body>` 前：
 
@@ -427,21 +392,25 @@ curl -s -o /dev/null -w 'admin /admin  -> %{http_code}\n' "https://$ADMIN_DOMAIN
 <script src="https://ai.example.com/embed.js" data-title="小冷"></script>
 ```
 
-设了嵌入口令则用 `.../embed.js?token=口令`。对方站点有 CSP 时放行：
+设了嵌入口令则 `.../embed.js?token=口令`。对方站点有 CSP 时放行：
 
 ```text
 script-src https://ai.example.com
-frame-src https://ai.example.com
+frame-src  https://ai.example.com
 ```
 
-HTTPS 页面只能嵌入 HTTPS 地址，所以本服务必须走上面的 HTTPS 反代。
+HTTPS 页面只能嵌 HTTPS 地址，所以本服务必须走 HTTPS 反代。
 
-### 11. 日常更新与回滚
+---
+
+## 日常运维
+
+### 更新与回滚
 
 ```bash
 cd /opt/ai-assistant
 
-# 更新前备份（data 与 .env 都含密钥，注意保管）
+# 先备份（data 和 .env 都含密钥）
 tar czf "backup-$(date +%F-%H%M).tgz" data .env
 
 git pull
@@ -450,7 +419,7 @@ docker compose ps
 curl -fsS http://127.0.0.1:8787/api/ping
 ```
 
-回滚到上一个提交：
+回滚：
 
 ```bash
 git log --oneline -5
@@ -458,29 +427,27 @@ git checkout <上一个提交号>
 docker compose up -d --build
 ```
 
-`data/` 不在 git 里，更新和回滚都不会动配置。旧镜像可清理：`docker image prune -f`。
+`data/` 不在 git 里，更新和回滚都不会动配置。旧镜像可清：`docker image prune -f`。
 
-**升级后必须复查双端口隔离**（防止新版本把后台路径漏回业务口）：
+**升级后复查隔离**（防止新版本把后台路径漏回业务口）：
 
 ```bash
-curl -s -o /dev/null -w 'business /admin -> %{http_code}\n' http://127.0.0.1:8787/admin        # 期望 404
-curl -s -o /dev/null -w 'admin /admin    -> %{http_code}\n' http://127.0.0.1:8788/admin        # 期望 200
-ss -lntp | grep 8788                                                                          # 应只见 127.0.0.1:8788
+curl -s -o /dev/null -w 'biz /admin   -> %{http_code}\n' http://127.0.0.1:8787/admin   # 期望 404
+curl -s -o /dev/null -w 'admin /admin -> %{http_code}\n' http://127.0.0.1:8788/admin   # 期望 200
+ss -lntp | grep 8788                                                                   # 应只见 127.0.0.1
 ```
 
-**改配置的三条生效规则（最容易踩）**：
+### 改配置的三条生效规则（最容易踩）
 
-| 改动 | 命令 | 原因 |
+| 改了什么 | 用什么命令 | 为什么 |
 | --- | --- | --- |
-| `.env`（端口 / ADMIN_TOKEN / 钉钉 / 限流） | `docker compose up -d` | 环境变量在**容器创建时**注入，`restart` 不重读 |
-| `data/config.json`（apiKey / appId / systemPrompt） | `docker compose restart app` | bind mount 的运行时文件，重启即重读，**不用重建** |
+| `.env`（端口 / 令牌 / 钉钉 / 限流 / `PUBLIC_SCHEME`） | `docker compose up -d` | 环境变量在**容器创建时**注入，`restart` 不重读 |
+| 后台里的配置（Key / 形象 / 值班表 / 人员） | 不用重启 | 直接写 `data/`，进程每次读文件 |
 | `NODE_IMAGE` / `NPM_REGISTRY`（换镜像源） | `docker compose build --no-cache && docker compose up -d` | 是 build arg，命中缓存不生效 |
 
-改完 `data/config.json` 记得保持属主与权限：`chown -R 1000:1000 data && chmod 600 data/config.json`。
+### 备份、恢复、迁移
 
-### 12. 备份、恢复、迁移
-
-备份（配置里有 API Key，注意保管）：
+备份（含 API Key，注意保管）：
 
 ```bash
 cd /opt/ai-assistant
@@ -489,57 +456,61 @@ tar czf "backup-$(date +%F-%H%M).tgz" data .env
 
 恢复到新机器：装 Docker → 拉代码 → 解开备份到 `$APP_DIR` → `chown -R 1000:1000 data` → `docker compose up -d --build`。
 
-从旧服务器迁移，只拷三样到 `data/`（路径按旧部署实际目录替换，早期 A 服务器是 `/opt/aitalk/bailian-proxy`）：
+从旧服务器迁移，只拷三样到 `data/`（旧部署路径可能是 `/opt/aitalk/bailian-proxy`）：
 
 ```bash
-scp root@旧服务器:<旧部署目录>/bailian-proxy/config.json  data/
-scp root@旧服务器:<旧部署目录>/bailian-proxy/sidebar.json data/
-scp -r root@旧服务器:<旧部署目录>/bailian-proxy/uploads   data/
+scp root@旧服务器:<旧部署目录>/config.json  data/
+scp root@旧服务器:<旧部署目录>/sidebar.json data/
+scp -r root@旧服务器:<旧部署目录>/uploads   data/
 chown -R 1000:1000 data
 docker compose up -d
 ```
 
-迁移后更新钉钉回调地址、服务器出口 IP、DNS。
+迁移后要更新：钉钉回调地址、服务器出口 IP 白名单、DNS。
 
-### 13. 故障排查
+### 故障排查
 
 | 现象 | 原因与处理 |
 | --- | --- |
-| 浏览器打不开域名 | DNS 没指向本机、80/443 没放行、反代没起；先 `dig +short 域名` 和 `nginx -t` |
-| 访问 502 | `docker compose ps` 看 app 是否 healthy，`docker compose logs --tail 100 app` |
-| `docker compose up` 拉镜像超时 | 默认已用 DaoCloud 国内镜像；仍失败时在 `.env` 改 `NODE_IMAGE`，或配 Docker 镜像加速 |
-| app 起不来，日志 `EACCES /data` | `chown -R 1000:1000 data` 后 `docker compose restart app` |
-| `/api/ping` 的 `configured` 为 false | `data/config.json` 没填 `apiKey` 或没填 `appId`/`model`；改完 `docker compose restart app` |
-| 后台没让登录就进去了 | `ADMIN_TOKEN` 为空且钉钉没配置成功；先配钉钉或临时设 token，别把后台裸奔在公网 |
-| 扫码报 redirect_uri 错误 | 两种可能：① **协议推错**——nginx 是 HTTPS 入口但没传 `X-Forwarded-Proto`，服务端按 `http://` 推导。日志会有 `回调地址按 http 推导` 警告，`.env` 加 `PUBLIC_SCHEME=https` 后 `docker compose up -d` 即可；② **域名推错**——nginx 没传 `Host`（日志有 `推导不出回调域名`），此时设 `PUBLIC_ORIGIN` 兜底 |
+| 打不开域名 | DNS 没指过来、80/443 没放行、nginx 没起。先 `dig +short 域名` 和 `nginx -t` |
+| 访问 502 | `docker compose ps` 看是否 healthy，`docker compose logs --tail 100 app` |
+| 拉镜像超时 | 已默认用 DaoCloud 国内镜像；仍失败就改 `.env` 的 `NODE_IMAGE` 或配 Docker 加速 |
+| 起不来，日志 `EACCES /data` | `chown -R 1000:1000 data` 后 `docker compose restart app` |
+| `/api/ping` 的 `configured` 为 false | 后台没填 Key，或填的还是模板占位符（启动日志会写 `Key 状态: 是占位符`）。去「模型设置」重填真实 Key |
+| 对话报 401 / 鉴权失败 | Key 错了或过期；或 appId/model 与 Key 不匹配 |
+| 后台没登录就进去了 | `ADMIN_TOKEN` 空 且 钉钉没配好 且 `ADMIN_NO_AUTH=1`。这是预期行为，但要确保管理口只有内网能到 |
+| 扫码报 `redirect_uri` 不匹配 | ① **协议错**：`.env` 加 `PUBLIC_SCHEME=https` 后 `up -d`（日志有 `回调地址按 http 推导`）；② **域名错**：nginx 没传 `Host`（日志有 `推导不出回调域名`），设 `PUBLIC_ORIGIN` 兜底 |
 | 钉钉报 `60020` | 钉钉后台「服务器出口 IP」没加宿主机公网 IP |
-| 扫码后没有任何反应 | 检查 `DINGTALK_CORP_ID`、应用权限、应用是否已发布 |
-| 回答不逐字输出 | 反代少了 `proxy_buffering off` 或 `proxy_read_timeout 300s` |
-| 上传头像失败 | `data/uploads` 权限不对，`chown -R 1000:1000 data` |
-| 8787 被占用 | `.env` 改 `APP_PORT`，例如 `8790`，再 `docker compose up -d` |
-| 配置改坏了 | 服务器会留 `data/config.json.corrupt-时间戳`；从备份恢复或重填 |
+| 扫码后没反应 | 检查 `DINGTALK_CORP_ID`、应用权限、应用是否已发布 |
+| 回答不逐字输出、一次性冒出来 | nginx 少了 `proxy_buffering off` 或 `proxy_read_timeout 300s`（仅 `/api/chat/stream`） |
+| 上传头像失败 | `chown -R 1000:1000 data` |
+| 全员被 429 | ① nginx 没传 `X-Real-IP`（最常见）；② 反代不在 `TRUST_PROXY` 网段；③ 办公网 NAT 共用出口 IP → 填 `CHAT_RATE_EXEMPT` |
+| 8787 被占用 | `.env` 改 `APP_PORT`，如 `8790`，再 `up -d` |
+| 配置改坏了 | 服务会留 `data/config.json.corrupt-时间戳` 备份，从备份恢复或重填 |
 
 常用命令：
 
 ```bash
 docker compose ps
 docker compose logs -f app
-docker compose restart app
+docker compose restart app     # 改 data/ 里的文件后用
+docker compose up -d           # 改 .env 后用
 docker compose down            # 停止（data 不受影响）
-docker compose up -d           # 再启动
 ```
 
-### 14. 不想用 Docker
+### 不想用 Docker
 
-按 git 历史里的 systemd + nginx 方案部署（`git show bb8860f:README.md`），需要服务器装 Node 20+、nginx、certbot。功能一致，步骤更多。
+按 git 历史里的 systemd + nginx 方案部署：`git show bb8860f:README.md`。需要服务器装 Node 20+、nginx、certbot，功能一致，步骤更多。
 
-## 配置
+## 配置参考
 
-`bailian-proxy/config.json`（从 `config.example.json` 复制，**已被 .gitignore 忽略，严禁提交**）：
+日常不用碰这些文件，后台点一点就改完了。这一节是给需要手工干预时查的。
+
+`data/config.json`（Docker 部署实际路径；从 `bailian-proxy/config.example.json` 复制，**已被 .gitignore 忽略，严禁提交**）：
 
 | 字段 | 说明 |
 | --- | --- |
-| `apiKey` | 百炼 API Key，必填 |
+| `apiKey` | 百炼 API Key。**后台「模型设置」填，不用手工改这里** |
 | `appId` | 智能体应用 ID（推荐，支持云端多轮记忆与人设/知识库） |
 | `model` | 模型直调名称（如 `qwen-plus`），与 `appId` 二选一 |
 | `systemPrompt` | 模型直调模式的系统提示词 |
@@ -547,7 +518,7 @@ docker compose up -d           # 再启动
 | `allowedDomains` | 允许 iframe 嵌入本组件的站点域名（空格分隔）；留空不限制，由 CSP `frame-ancestors` 生效 |
 | `embedToken` | 嵌入口令；设置后 `/embed.js` 必须带 `?token=` 才下发 |
 
-钉钉登录凭据不放在这里，用 `.env` 的 `DINGTALK_APP_KEY` / `DINGTALK_APP_SECRET` / `DINGTALK_CORP_ID`（见部署第 7 步）。旧部署写在 `config.json` 的同名字段仍兼容，且优先级高于环境变量。
+钉钉登录凭据不放在这里，用 `.env` 的 `DINGTALK_APP_KEY` / `DINGTALK_APP_SECRET` / `DINGTALK_CORP_ID`（见「上线后配置 → 配钉钉登录」）。旧部署写在 `config.json` 的同名字段仍兼容，且优先级高于环境变量。
 
 ### 管理后台钉钉登录
 

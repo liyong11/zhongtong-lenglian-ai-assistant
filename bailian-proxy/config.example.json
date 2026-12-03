@@ -1,7 +1,7 @@
 {
-  "_说明": "复制本文件为 config.json 并填入真实配置。apiKey 必填；appId 与 model 二选一。钉钉登录凭据不在这里配：Docker 部署写在 .env 的 DINGTALK_APP_KEY / DINGTALK_APP_SECRET / DINGTALK_CORP_ID；旧部署仍兼容本文件的同名字段。adminUsers 为钉钉 userId 白名单，留空表示企业内所有登录用户均可进后台。",
-  "apiKey": "sk-你的百炼APIKey",
-  "appId": "你的智能体应用ID（可选）",
+  "_说明": "通常不用手工编辑本文件。首次部署后打开管理后台 /admin →「模型设置」填 API Key 与 appId/model，后台会写回这里。本文件只作为 data/config.json 不存在时的初始模板。apiKey 与 appId/model 留空 = 未配置（/api/ping 的 configured 为 false），属正常初始状态。钉钉登录凭据不在这里配：Docker 部署写在 .env 的 DINGTALK_APP_KEY / DINGTALK_APP_SECRET / DINGTALK_CORP_ID；旧部署仍兼容本文件的同名字段。adminUsers 为钉钉 userId 白名单，留空表示企业内所有登录用户均可进后台。",
+  "apiKey": "",
+  "appId": "",
   "model": "",
   "systemPrompt": "你是中通冷链订单管理系统的智能助理「小冷」，为一线客服与操作员服务。你熟悉订单管理、异常工单、退单工单等模块的操作流程，回复要简洁、分点、可执行；涉及订单具体数据时提醒用户核对系统页面；无法解决时建议用户点击输入框上方的「一键转工单」转人工。请用简体中文回答。",
   "adminUsers": []
