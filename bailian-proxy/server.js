@@ -1244,7 +1244,14 @@ async function handleRequest(req, res) {
     // 单条流最长 SSE_TIMEOUT_SEC 秒，防止长连接堆积
     const streamTimeout = setTimeout(() => { try { res.end(); } catch (e) { /* 忽略 */ } }, SSE_TIMEOUT_SEC * 1000);
     let released = false;
-    const releaseStream = () => { if (released) return; released = true; activeStreams = Math.max(0, activeStreams - 1); clearTimeout(streamTimeout); };
+    let heartbeat = null;
+    const releaseStream = () => {
+      if (released) return;
+      released = true;
+      activeStreams = Math.max(0, activeStreams - 1);
+      clearTimeout(streamTimeout);
+      if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
+    };
     res.on('close', releaseStream);
     res.on('finish', releaseStream);
     const cfg = loadConfig();
@@ -1258,9 +1265,20 @@ async function handleRequest(req, res) {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
-      'Connection': 'keep-alive'
+      'Connection': 'keep-alive',
+      // 关键：nginx 见到这个头会对本条响应禁用 proxy_buffering，
+      // 不需要在前置 nginx 里写 proxy_buffering off（很多公司的标准模板不让改）。
+      // 不加的话，nginx 会把 SSE 攒满缓冲区才吐给浏览器，表现是「转很久然后一次性刷出全文」。
+      'X-Accel-Buffering': 'no'
     });
     writeSse(res, 'ready', { mode: mode });
+    // 心跳：模型「思考」阶段可能几十秒不吐任何字节，而 nginx 的 proxy_read_timeout
+    // 默认 60 秒、网关/LB 通常也是 60s，会先把连接掐掉，前端看到的是「无响应/断流」。
+    // 每 15 秒写一个 SSE 注释行（以 ':' 开头，客户端会忽略）保持连接活跃。
+    heartbeat = setInterval(() => {
+      try { res.write(': ping\n\n'); } catch (e) { /* 连接已断，交给 close 回收 */ }
+    }, 15000);
+    if (heartbeat.unref) heartbeat.unref();
     console.log('[chat] 收到提问 (' + mode + '):', prompt.slice(0, 120).replace(/\s+/g, ' '));
     try {
       if (!isUsableKey(cfg.apiKey)) {
