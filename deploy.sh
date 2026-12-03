@@ -139,31 +139,91 @@ fetch_code() {
   fetch_by_tarball "$dir"
 }
 
+# 代码是否真的发生了变化：决定后面要不要重建镜像
+CODE_UPDATED=0
+
+# 更新代码会连 deploy.sh 一起覆盖成仓库版本，你在顶部填的参数就丢了。
+# 这里先把「当前正在跑的这一份」留一份，更新完再把顶部参数区提出来还原。
+# 注意：这一段必须在任何 fetch_code / git reset 之前执行。
+PARAMS_BEGIN='# ============================================================================'
+SCRIPT_SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+SAVED_PARAMS=""
+if [ -f "$SCRIPT_SELF" ]; then
+  SAVED_PARAMS="$(mktemp)"
+  # 取「↓↓↓ 在这里改你的参数 ↓↓↓」到「↑↑↑ 以上是全部可调项 ↑↑↑」之间的内容
+  awk '/^#.*↓↓↓ 在这里改你的参数/{flag=1; next} /^#.*↑↑↑ 以上是全部可调项/{flag=0} flag' "$SCRIPT_SELF" > "$SAVED_PARAMS" 2>/dev/null || true
+fi
+# 退出时清掉临时文件
+trap '[ -n "${SAVED_PARAMS:-}" ] && rm -f "$SAVED_PARAMS"' EXIT
+restore_params() {
+  # 把用户填的参数区还原到新拉下来的 deploy.sh 里
+  [ -s "${SAVED_PARAMS:-}" ] || return 0
+  local target="$INSTALL_DIR/deploy.sh"
+  [ -f "$target" ] || return 0
+  # 新文件里同样两行标记存在才替换，避免结构变了乱插
+  grep -q '^#.*↓↓↓ 在这里改你的参数' "$target" && grep -q '^#.*↑↑↑ 以上是全部可调项' "$target" || {
+    warn "新版 deploy.sh 结构已变，参数未自动还原，请手动核对顶部变量"
+    return 0
+  }
+  awk -v pfile="$SAVED_PARAMS" '
+    /^#.*↓↓↓ 在这里改你的参数/ { print; while ((getline line < pfile) > 0) print line; skip=1; next }
+    /^#.*↑↑↑ 以上是全部可调项/ { skip=0 }
+    !skip { print }
+  ' "$target" > "$target.new" && mv "$target.new" "$target" && chmod +x "$target"
+  ok "已把你填的参数还原到新的 deploy.sh（原脚本留存于 deploy.sh.prev）"
+}
+
 if [ ! -f "$INSTALL_DIR/docker-compose.yml" ]; then
   info "首次部署，准备 $INSTALL_DIR"
   run mkdir -p "$INSTALL_DIR"
-  fetch_code "$INSTALL_DIR" || die "代码下载失败，请检查网络/代理"
+  # 目录非空（比如先把 deploy.sh 拷进来了）会导致 git clone 失败，
+  # 回落 tarball 解包后代码是齐的，这种情况不该中止。
+  fetch_code "$INSTALL_DIR" || die "代码下载失败，请检查网络/代理（git 与 tarball 都失败了）"
+  # 下载完必须能看见 compose 文件，否则说明解包没落地，继续下去会 build 失败
+  [ -f "$INSTALL_DIR/docker-compose.yml" ] || die "代码不完整：$INSTALL_DIR 下没有 docker-compose.yml。
+       目录里可能有残留文件挡住了 git clone。清空该目录（保留 deploy.sh 无妨）后重跑。"
+  CODE_UPDATED=1
   ok "代码就绪"
 elif [ "$MODE" = "config" ]; then
   info "跳过代码更新（--config-only）"
 elif [ -d "$INSTALL_DIR/.git" ]; then
   info "更新代码到 $REPO_BRANCH 最新（git 模式）"
+  # 这里失败必须让整个脚本停下来：
+  # ① git reset --hard 会把 deploy.sh 一起还原成仓库版本 → 你填在顶部的参数丢了
+  #    ② 继续往下走会用仓库默认值重写 .env，运行中的服务被改配置，而你可能以为更新成功了
+  _head_before="$(run git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null || echo '')"
   if run git -C "$INSTALL_DIR" fetch --depth 1 origin "$REPO_BRANCH" \
      && run git -C "$INSTALL_DIR" reset --hard "origin/$REPO_BRANCH"; then
-    ok "代码已更新"
+    _head_after="$(run git -C "$INSTALL_DIR" rev-parse HEAD 2>/dev/null || echo '')"
+    _hb="$(printf '%.8s' "$_head_before")"
+    _ha="$(printf '%.8s' "$_head_after")"
+    if [ -n "$_head_before" ] && [ "$_head_before" = "$_head_after" ]; then
+      ok "代码已是最新（${_ha}）"
+    else
+      ok "代码已更新 ${_hb} → ${_ha}"
+      CODE_UPDATED=1
+      [ -f "$INSTALL_DIR/deploy.sh" ] && run cp "$INSTALL_DIR/deploy.sh" "$INSTALL_DIR/deploy.sh.prev" 2>/dev/null || true
+      restore_params
+    fi
   else
-    warn "代码更新失败，继续用当前代码"
+    die "代码更新失败，已中止（未改动 .env，未重建容器）。
+       常见原因：服务器访问不了 github.com。
+       想用当前已部署的代码重建，加 --config-only；想继续更新，先排查网络。"
   fi
 else
   # tarball 模式（git 不可用时的回落）：重新下载覆盖代码。
   # data/ 与 .env 都不在下面的清理清单里，天然保留，不用备份搬移。
   info "更新代码（tarball 模式，data/ 与 .env 保留原地）"
+  [ -f "$INSTALL_DIR/deploy.sh" ] && run cp "$INSTALL_DIR/deploy.sh" "$INSTALL_DIR/deploy.sh.prev" 2>/dev/null || true
   CLEAN_LIST="Dockerfile docker-compose.yml .env.example .dockerignore package.json package-lock.json pnpm-lock.yaml pnpm-workspace.yaml vite.config.mjs index.html README.md deploy.sh src public docs bailian-proxy dist node_modules"
   for item in $CLEAN_LIST; do run rm -rf "$INSTALL_DIR/$item"; done
-  if fetch_by_tarball "$INSTALL_DIR"; then
+  if fetch_by_tarball "$INSTALL_DIR" && [ -f "$INSTALL_DIR/docker-compose.yml" ]; then
+    CODE_UPDATED=1
+    restore_params
     ok "代码已更新（data/ 与 .env 未改动）"
   else
-    warn "代码更新失败，旧代码已被清理，请手动重新下载：$REPO_URL"
+    die "代码更新失败，已中止。$INSTALL_DIR 下的代码目录已被清理，
+       请手动重新下载后再跑：$REPO_URL"
   fi
 fi
 
@@ -249,6 +309,26 @@ run chown -R 1000:1000 "$INSTALL_DIR/data" || warn "chown 失败，若启动报 
 [ "$NEED_CFG" = "1" ] && warn "已生成 data/config.json 模板，需填真实 apiKey（见文末）"
 
 # ---------- 4. 构建与启动 ----------
+# RESET 或「代码刚被更新过」都必须重建镜像，否则改了 server.js 也不会生效。
+# 原来判断「镜像已存在就跳过构建」，导致更新代码后重跑脚本，容器里跑的还是旧镜像。
+NEED_BUILD=0
+case "$MODE" in
+  reset|upgrade) NEED_BUILD=1 ;;
+  config)        NEED_BUILD=0 ;;
+  *)             [ "${CODE_UPDATED:-0}" = "1" ] && NEED_BUILD=1
+                 [ -z "$(run docker images -q zto-ai-assistant:latest 2>/dev/null)" ] && NEED_BUILD=1 ;;
+esac
+
+# --reset 前自动备份 data 与 .env：这一步会删容器删镜像，留个后手不亏
+if [ "$MODE" = "reset" ] && [ -d "$INSTALL_DIR/data" ]; then
+  _bk="$INSTALL_DIR/backup-$(date +%Y%m%d-%H%M%S).tgz"
+  if run tar czf "$_bk" -C "$INSTALL_DIR" data .env 2>/dev/null; then
+    ok "已备份 → $_bk"
+  else
+    warn "备份失败（不影响继续），如需备份请手动 tar czf backup.tgz data .env"
+  fi
+fi
+
 case "$MODE" in
   reset)
     info "清理容器与本地镜像（data/ 保留）"
@@ -263,15 +343,19 @@ case "$MODE" in
     dc up -d || die "容器启动失败"
     ;;
   config)
-    info "仅重建容器"
+    info "仅重建容器（代码未更新，不重建镜像）"
     dc up -d --force-recreate || die "容器启动失败"
     ;;
   *)
-    if [ -z "$(run docker images -q zto-ai-assistant:latest 2>/dev/null)" ]; then
-      info "首次构建镜像（2~5 分钟，请耐心等）"
+    if [ "$NEED_BUILD" = "1" ]; then
+      if [ "${CODE_UPDATED:-0}" = "1" ]; then
+        info "代码已更新，重建镜像（2~5 分钟）"
+      else
+        info "首次构建镜像（2~5 分钟，请耐心等）"
+      fi
       dc build || die "镜像构建失败"
     else
-      info "镜像已存在，跳过构建（要强制重建用 --reset）"
+      info "代码与镜像都是最新的，跳过构建"
     fi
     dc up -d || die "容器启动失败"
     ;;
