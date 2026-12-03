@@ -26,9 +26,19 @@ const DIST_ROOT = path.resolve(__dirname, '../dist');
 const PORT = process.env.PORT || 8787;
 // 可选：管理端口。设置后，公共端口不再响应后台页面与后台接口
 const ADMIN_PORT = Number(process.env.ADMIN_PORT || 0);
-const ADMIN_BIND = process.env.ADMIN_BIND || '127.0.0.1';
+// 容器内监听地址。Docker 下必须是 0.0.0.0，否则 docker-proxy 无法转发到容器；
+// 对外隔离靠 compose 的宿主机绑定地址（ADMIN_BIND），不靠这里
+const ADMIN_BIND = process.env.ADMIN_LISTEN || process.env.ADMIN_BIND || '127.0.0.1';
 const ADMIN_ENABLED = ADMIN_PORT > 0 && ADMIN_PORT !== Number(PORT);
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || '';
+// 免鉴权开关：ADMIN_NO_AUTH=1 时后台不做任何认证，进后台自行配置。
+// 仅供「管理口只绑回环 + 内网 nginx 反代 + 内网域名」这类网络层已隔离的部署使用。
+// 一旦管理口对外可达，等于后台完全开放，务必配合 §安全 的访问控制。
+const ADMIN_NO_AUTH = /^(1|true|yes|on)$/i.test(String(process.env.ADMIN_NO_AUTH || ''));
+// 后台登录/令牌校验失败限流：防暴力破解。0 = 关闭
+const ADMIN_LOGIN_RATE_LIMIT = Number(process.env.ADMIN_LOGIN_RATE_LIMIT || 10);
+// 反代后取真实客户端 IP 的可信来源（逗号分隔 CIDR/IP）。只有来自这些地址的请求才采信 XFF
+const TRUST_PROXY = String(process.env.TRUST_PROXY || '127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16');
 const DATA_DIR = path.resolve(process.env.DATA_DIR || __dirname); // 运行时数据目录（Docker 里挂 /data）
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const CFG_PATH = path.join(DATA_DIR, 'config.json');
@@ -199,11 +209,20 @@ function destroySession(req) {
     saveSessions();
   }
 }
-function setSessionCookie(res, sid) {
-  res.setHeader('Set-Cookie', SESSION_COOKIE + '=' + sid + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + Math.floor(SESSION_TTL / 1000));
+// 会话 Cookie：HttpOnly 防 XSS 读取，SameSite=Lax 防跨站携带，HTTPS 场景补 Secure 防明文回传
+// 是否 HTTPS 由 PUBLIC_ORIGIN 或反代头判断，避免纯 HTTP 内网部署时 Cookie 被浏览器丢弃
+function isHttps(req) {
+  if (String(process.env.PUBLIC_ORIGIN || '').toLowerCase().startsWith('https://')) return true;
+  return String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
 }
-function clearSessionCookie(res) {
-  res.setHeader('Set-Cookie', SESSION_COOKIE + '=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+function sessionCookieFlags(req) {
+  return 'Path=/; HttpOnly; SameSite=Lax' + (isHttps(req) ? '; Secure' : '');
+}
+function setSessionCookie(req, res, sid) {
+  res.setHeader('Set-Cookie', SESSION_COOKIE + '=' + sid + '; ' + sessionCookieFlags(req) + '; Max-Age=' + Math.floor(SESSION_TTL / 1000));
+}
+function clearSessionCookie(req, res) {
+  res.setHeader('Set-Cookie', SESSION_COOKIE + '=; ' + sessionCookieFlags(req) + '; Max-Age=0');
 }
 
 // 管理员判定（人员设置驱动）：勾选「管理员」的人员可登录后台。
@@ -244,6 +263,8 @@ function recordStaffUserId(user) {
 const loginStates = new Map();
 
 function isAdmin(req) {
+  // 显式免鉴权：管理口只在内网可达时使用，进后台自行配置
+  if (ADMIN_NO_AUTH) return true;
   if (ADMIN_TOKEN) {
     const supplied = Buffer.from(String(req.headers['x-admin-token'] || ''));
     const expected = Buffer.from(ADMIN_TOKEN);
@@ -262,6 +283,17 @@ function isAdmin(req) {
 
 function requireAdmin(req, res) {
   if (isAdmin(req)) return true;
+  // 鉴权失败按 IP 计数：令牌/登录被暴力尝试时快速封顶，避免后台口令被离线猜解
+  const ip = clientIp(req);
+  const now = Date.now();
+  const hits = (adminLoginBuckets.get(ip) || []).filter((t) => now - t < RATE_WINDOW_MS);
+  hits.push(now);
+  adminLoginBuckets.set(ip, hits);
+  if (ADMIN_LOGIN_RATE_LIMIT > 0 && hits.length > ADMIN_LOGIN_RATE_LIMIT) {
+    console.warn('[auth] 后台鉴权失败次数超限，已限流 ip=' + ip);
+    send(res, 429, { success: false, error: '尝试次数过多，请稍后再试' });
+    return false;
+  }
   send(res, 401, { success: false, error: '需要登录管理后台' });
   return false;
 }
@@ -558,15 +590,77 @@ function mapErr(status, data) {
   return '百炼服务返回错误（' + status + '）' + (code ? '：' + code : '') + (msg ? ' - ' + msg : '');
 }
 
+// ---------- 真实客户端 IP：反代（nginx / 容器网关）后不能直接用 remoteAddress ----------
+// 反代下所有请求的 remoteAddress 都是 127.0.0.1 或网关 IP，直接用会让全站共用一个限流桶：
+// 一个人刷满，所有人都被 429。这里只对「可信来源」采信 X-Forwarded-For / X-Real-IP。
+function normalizeIp(ip) {
+  return String(ip || '').trim().replace(/^\[|\]$/g, '').replace(/^::ffff:/i, '');
+}
+
+function ipToLong(ip) {
+  const parts = normalizeIp(ip).split('.');
+  if (parts.length !== 4) return null;
+  let n = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const v = Number(part);
+    if (v > 255) return null;
+    n = n * 256 + v;
+  }
+  return n;
+}
+
+// 可信来源：支持 CIDR（IPv4）与精确 IP（含 IPv6 字面量）
+const TRUSTED_PROXIES = TRUST_PROXY.split(',')
+  .map((item) => normalizeIp(item).toLowerCase())
+  .filter(Boolean)
+  .map((item) => {
+    const slash = item.indexOf('/');
+    if (slash === -1) return { exact: item, base: null, mask: null };
+    const base = ipToLong(item.slice(0, slash));
+    const bits = Number(item.slice(slash + 1));
+    if (base === null || !Number.isInteger(bits) || bits < 0 || bits > 32) return null;
+    const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+    return { exact: null, base, mask };
+  })
+  .filter(Boolean);
+
+function isTrustedProxy(ip) {
+  const host = normalizeIp(ip).toLowerCase();
+  if (!host) return false;
+  const long = ipToLong(host);
+  return TRUSTED_PROXIES.some((rule) =>
+    rule.exact !== null ? rule.exact === host : (long !== null && ((long & rule.mask) >>> 0) === (rule.base & rule.mask))
+  );
+}
+
+// 取真实客户端 IP：来源可信时，取 XFF 链中最右侧「非可信」地址（最接近真实客户端）
+function clientIp(req) {
+  const remote = normalizeIp(req.socket && req.socket.remoteAddress);
+  if (!isTrustedProxy(remote)) return remote || 'unknown';
+  const xff = String(req.headers['x-forwarded-for'] || '')
+    .split(',')
+    .map((item) => normalizeIp(item))
+    .filter(Boolean);
+  for (let i = xff.length - 1; i >= 0; i--) {
+    if (!isTrustedProxy(xff[i])) return xff[i];
+  }
+  const realIp = normalizeIp(req.headers['x-real-ip']);
+  if (realIp && !isTrustedProxy(realIp)) return realIp;
+  return remote || 'unknown';
+}
+
 // ---------- 对话接口限流：按 IP 滑动窗口，防止第三方页面直接刷对话接口烧百炼配额 ----------
 const RATE_WINDOW_MS = 60 * 1000;
 const RATE_LIMIT = Number(process.env.CHAT_RATE_LIMIT || 30);
 const rateBuckets = new Map(); // ip -> 最近请求时间戳
+// 后台鉴权失败计数：仅统计失败，成功登录不受影响
+const adminLoginBuckets = new Map(); // ip -> 失败时间戳数组
 const MAX_CONCURRENT_STREAMS = Math.max(1, Number(process.env.SSE_MAX_CONCURRENT || 50)); // 全局 SSE 并发上限（SSE_MAX_CONCURRENT 可按服务器规格调整），防止高并发撑爆小内存服务器
 let activeStreams = 0;
 function tooManyRequests(req) {
   if (!(RATE_LIMIT > 0)) return false;
-  const ip = (req.socket && req.socket.remoteAddress) || 'unknown';
+  const ip = clientIp(req);
   const now = Date.now();
   if (rateBuckets.size > 10000) {
     for (const [key, list] of rateBuckets) {
@@ -617,7 +711,8 @@ function isBlockedHost(hostname) {
 }
 
 // ---------- 静态文件 ----------
-function serveFile(res, filePath) {
+// reqPath 为请求路径，用于区分「气泡页」与「后台/登录页」的 iframe 策略
+function serveFile(res, filePath, reqPath) {
   fs.readFile(filePath, (err, buf) => {
     if (err) { send(res, 404, { error: 'not found' }); return; }
     const ext = path.extname(filePath).toLowerCase();
@@ -626,10 +721,20 @@ function serveFile(res, filePath) {
       'Cache-Control': 'no-cache',
       'X-Content-Type-Options': 'nosniff'
     };
-    // 防盗链：配置了嵌入白名单后，页面仅允许本站与白名单站点 iframe 展示（悬浮与 iframe 嵌入最终都走 iframe，一并覆盖）
     if (ext === '.html') {
-      const csp = frameAncestorsCsp(loadConfig());
-      if (csp) headers['Content-Security-Policy'] = csp;
+      // 后台与登录页禁止任何站点 iframe 嵌入：否则白名单里的第三方站点能把后台套进 iframe，
+      // 配合点击劫持诱导管理员操作。只有气泡页才允许按白名单放宽。
+      const p = String(reqPath || '');
+      const isAdminShell = p === '/admin' || p.startsWith('/admin/')
+        || p === '/login' || p.startsWith('/login/');
+      if (isAdminShell) {
+        headers['Content-Security-Policy'] = "frame-ancestors 'none'";
+        headers['X-Frame-Options'] = 'DENY';
+      } else {
+        // 防盗链：配置了嵌入白名单后，气泡页仅允许本站与白名单站点 iframe 展示
+        const csp = frameAncestorsCsp(loadConfig());
+        if (csp) headers['Content-Security-Policy'] = csp;
+      }
     }
     res.writeHead(200, headers);
     res.end(buf);
@@ -687,7 +792,7 @@ async function handleRequest(req, res) {
         && crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(expected));
       if (!ok) { send(res, 403, { error: 'invalid embed token' }); return; }
     }
-    serveFile(res, path.join(DIST_ROOT, 'embed.js'));
+    serveFile(res, path.join(DIST_ROOT, 'embed.js'), '/embed.js');
     return;
   }
 
@@ -744,7 +849,7 @@ async function handleRequest(req, res) {
         fail('该账号不在管理白名单内');
         return;
       }
-      setSessionCookie(res, createSession({ id: user.userId, name: user.name, avatar: user.avatar }));
+      setSessionCookie(req, res, createSession({ id: user.userId, name: user.name, avatar: user.avatar }));
       recordStaffUserId({ id: user.userId, name: user.name });
       console.log('[auth] 扫码登录: ' + user.name + ' (' + user.userId + ')');
       res.writeHead(302, { Location: backTo });
@@ -772,7 +877,7 @@ async function handleRequest(req, res) {
         send(res, 403, { success: false, error: '该账号不在管理白名单内' });
         return;
       }
-      setSessionCookie(res, createSession({ id: user.userId, name: user.name, avatar: user.avatar }));
+      setSessionCookie(req, res, createSession({ id: user.userId, name: user.name, avatar: user.avatar }));
       recordStaffUserId({ id: user.userId, name: user.name });
       console.log('[auth] 钉钉内免登: ' + user.name + ' (' + user.userId + ')');
       send(res, 200, { success: true, user: { id: user.userId, name: user.name, avatar: user.avatar } });
@@ -785,7 +890,7 @@ async function handleRequest(req, res) {
 
   if (req.method === 'POST' && req.url.split('?')[0] === '/api/auth/logout') {
     destroySession(req);
-    clearSessionCookie(res);
+    clearSessionCookie(req, res);
     send(res, 200, { success: true });
     return;
   }
@@ -1070,7 +1175,7 @@ async function handleRequest(req, res) {
       return;
     }
     if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-      serveFile(res, filePath);
+      serveFile(res, filePath, pathname);
       return;
     }
     if (path.extname(pathname)) { send(res, 404, { error: 'not found' }); return; }
@@ -1079,7 +1184,7 @@ async function handleRequest(req, res) {
       send(res, 503, { error: '前端尚未构建，请先运行 pnpm build' });
       return;
     }
-    serveFile(res, indexPath);
+    serveFile(res, indexPath, pathname);
     return;
   }
 
@@ -1088,12 +1193,20 @@ async function handleRequest(req, res) {
 
 const server = http.createServer(handleRequest);
 
-if (ADMIN_ENABLED && !ADMIN_TOKEN && !dingtalkReady(loadConfig())) {
+if (ADMIN_ENABLED && !ADMIN_NO_AUTH && !ADMIN_TOKEN && !dingtalkReady(loadConfig())) {
   console.error('');
   console.error('  [启动失败] 已开启管理端口（ADMIN_PORT），但没有 ADMIN_TOKEN 或钉钉凭据。');
-  console.error('  请至少配置一种后台鉴权后再启动。');
+  console.error('  请至少配置一种后台鉴权后再启动；确认管理口仅内网可达时，');
+  console.error('  可显式设置 ADMIN_NO_AUTH=1 跳过鉴权（自行承担暴露风险）。');
   console.error('');
   process.exit(1);
+}
+
+if (ADMIN_ENABLED && ADMIN_NO_AUTH) {
+  console.warn('');
+  console.warn('  [注意] 已设置 ADMIN_NO_AUTH=1，管理后台不做任何鉴权。');
+  console.warn('  请确认管理口只绑回环/内网，且公网入口已屏蔽 /admin、/api/admin、/api/auth。');
+  console.warn('');
 }
 
 server.listen(PORT, () => {
@@ -1113,17 +1226,24 @@ server.listen(PORT, () => {
   console.log('  ─────────────────────────────────────────');
   const bootCfg = loadConfig();
   const bootAdmins = (Array.isArray(loadSidebar().staff) ? loadSidebar().staff : []).filter((s) => s && s.isAdmin);
-  console.log('  管理鉴权 : ' + (dingtalkReady(bootCfg)
-    ? bootAdmins.length
-      ? '钉钉登录已启用（管理员 ' + bootAdmins.length + ' 人，其余钉钉用户禁止登录）'
-      : '钉钉登录已启用（未配置管理员，登录后请到「人员设置」勾选）'
-    : ADMIN_TOKEN ? '已启用 ADMIN_TOKEN' : '未启用（仅建议本地/内网使用）'));
+  console.log('  管理鉴权 : ' + (ADMIN_NO_AUTH
+    ? '已关闭（ADMIN_NO_AUTH=1，仅限内网可达）'
+    : dingtalkReady(bootCfg)
+      ? bootAdmins.length
+        ? '钉钉登录已启用（管理员 ' + bootAdmins.length + ' 人，其余钉钉用户禁止登录）'
+        : '钉钉登录已启用（未配置管理员，登录后请到「人员设置」勾选）'
+      : ADMIN_TOKEN ? '已启用 ADMIN_TOKEN' : '未启用（仅建议本地/内网使用）'));
   console.log('  对话限流 : ' + (RATE_LIMIT > 0 ? '每 IP ' + RATE_LIMIT + ' 次/分钟' : '未启用'));
+  console.log('  后台防爆破: ' + (ADMIN_LOGIN_RATE_LIMIT > 0 ? '每 IP ' + ADMIN_LOGIN_RATE_LIMIT + ' 次失败/分钟' : '未启用'));
+  console.log('  可信反代 : ' + TRUST_PROXY);
   console.log('');
 });
 
 if (ADMIN_ENABLED) {
   http.createServer(handleRequest).listen(ADMIN_PORT, ADMIN_BIND, () => {
-    console.log('  管理监听 : http://' + ADMIN_BIND + ':' + ADMIN_PORT + '（公共端口已屏蔽后台路径）');
+    console.log('  管理监听 : ' + ADMIN_BIND + ':' + ADMIN_PORT + '（公共端口已屏蔽后台路径）');
+    if (ADMIN_BIND === '0.0.0.0') {
+      console.warn('  [警告] 管理口监听 0.0.0.0，后台已对外可达。生产环境请改用具体内网网卡 IP。');
+    }
   });
 }

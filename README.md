@@ -24,29 +24,46 @@ pnpm start          # 启动代理，默认端口 8787（PORT 环境变量可覆
 
 开发模式：`pnpm dev`（Vite 5173，`/api` 自动代理到 8787，需同时跑 `pnpm dev:server`）。
 
-## 部署（Docker，单端口）
+## 部署（Docker，双端口隔离）
 
-一个 app 容器监听 `8787`，前面用 HTTPS 反向代理（公司 nginx/网关，或 nginx + certbot）。气泡和后台 `/admin` 同域：后台只对通过钉钉登录且被勾选为管理员的人开放。
+**核心设计：业务面与管理面分端口，管理面从网络层隔离。**
+
+一个 app 容器同时监听两个端口：
+
+| 端口 | 承载 | 建议暴露范围 |
+| --- | --- | --- |
+| `8787`（业务口） | 气泡页 `/`、`/embed.js`、`/api/chat/stream`、`/api/ping`、`/api/sidebar`(GET)、`/uploads/*` | 公网 |
+| `8788`（管理口） | `/admin`、`/login`、`/api/admin/*`、`/api/auth/*`、`/api/upload`、`/api/sidebar`(POST) | **仅内网 / 只绑宿主回环** |
 
 ```
-用户 → 443 HTTPS 反代 → app:8787（气泡、/admin、embed.js）→ /data
+访客 → 443 HTTPS（公网域名）→ app:8787（气泡、embed.js、对话）
+管理员 → 8443 HTTPS（内网域名）→ app:8788（后台、登录、配置）
+                                    └→ /data（config、sidebar、sessions、uploads）
 ```
 
-> 钉钉扫码回调要求生产环境使用 HTTPS 域名，不能是 IP 或纯 HTTP。没有 HTTPS 域名时，只能先用 `ADMIN_TOKEN` 过渡，钉钉登录配不了。
+关键行为：
+
+- **管理口开启后，业务口访问 `/admin`、`/api/admin/*`、`/api/auth/*` 一律返回 404**，不是靠应用鉴权兜底，而是路由层直接不给。
+- 管理口默认绑 `127.0.0.1`，只有宿主机上的反代能转发进来，**公网扫描器打不到 8788**。
+- 两份数据共用一个 `data/` 卷，不会出现配置分裂。
+- 只配 `ADMIN_TOKEN` 或只配钉钉、管理口开启时缺鉴权，**服务会直接启动失败并提示**，防止裸奔。
+
+> 钉钉扫码回调要求 HTTPS 域名，且回调走**管理员浏览器**（不是服务器出网），所以管理口需让管理员能访问。若管理员不出内网，直接用 `ADMIN_TOKEN`，不启用钉钉；若要在外网登录后台，则管理口也要有公网可达的 HTTPS 域名。
 
 ### 0. 准备清单
 
 - 一台 Linux 服务器（Ubuntu 22.04/24.04，2 核 4G 起），能 SSH 登录
-- 一个域名，DNS A 记录指向服务器，且能上 HTTPS
-- 钉钉企业内部应用的 `AppKey` / `AppSecret` / 企业 `CorpId`
+- 业务域名（如 `ai.example.com`）；需要外网访问后台时再准备管理域名（如 `admin.example.com`）
+- 钉钉企业内部应用的 `AppKey` / `AppSecret` / 企业 `CorpId`（可选，纯内网用 token 即可）
 - 百炼 `apiKey`，以及智能体应用 `appId`（或模型名 `model`）
-- 安全组/防火墙放行 `22`、`80`、`443`；`8787` 只给本机反代，不对公网放行
+- 安全组/防火墙放行 `22`、`80`、`443`；**`8787` 与 `8788` 都不对公网放行**，只给本机反代用
 
-下面命令默认以 `root` 执行；用普通用户时自行加 `sudo`。先设两个变量：
+下面命令默认以 `root` 执行；用普通用户时自行加 `sudo`。先设变量：
 
 ```bash
 export APP_DIR=/opt/ai-assistant
-export DOMAIN=ai.example.com        # 换成你的域名
+export DOMAIN=ai.example.com           # 业务域名
+export ADMIN_DOMAIN=admin.example.com  # 管理域名（仅外网访问后台时需要）
 ```
 
 ### 1. 安装 Docker
@@ -81,11 +98,20 @@ vi .env
 按实际填写：
 
 ```dotenv
+# 业务口
 APP_PORT=8787
 APP_BIND=127.0.0.1                 # 只给本机反代；直接 HTTP 调试时可临时 0.0.0.0
-PUBLIC_ORIGIN=https://ai.example.com
 
-# 过渡用：钉钉还没配好时用令牌进后台；钉钉生效后留空
+# 管理口（双端口隔离的关键）
+ADMIN_PORT=8788
+ADMIN_BIND=127.0.0.1               # 只绑宿主回环，公网不可达；内网其他机器要直连改成具体内网网卡 IP
+
+PUBLIC_ORIGIN=https://admin.example.com   # 钉钉回调地址的域名（管理域名）
+
+# 免鉴权：1 = 打开 /admin 直接进，进后台自行配置（仅限管理口只在内网可达时使用）
+ADMIN_NO_AUTH=1
+
+# 过渡用：钉钉还没配好时用令牌进后台；钉钉登录生效后可留空
 ADMIN_TOKEN=
 
 DINGTALK_APP_KEY=dingxxxx
@@ -93,10 +119,14 @@ DINGTALK_APP_SECRET=xxxx
 DINGTALK_CORP_ID=dingxxxx
 ```
 
-- `PUBLIC_ORIGIN` 必须是最终 HTTPS 地址，钉钉回调按它生成。
-- `ADMIN_TOKEN` 只在钉钉配好之前过渡用。**钉钉生效后留空即可，不需要 token**。
-- 如果钉钉和 token 都为空，后台是开放状态，只允许本机/临时调试，公网不能这样跑。
-- `APP_BIND=127.0.0.1` 时只能通过反代访问；先本机验证没问题再开 HTTPS。
+- `ADMIN_PORT` 设了就启用双端口：业务口不再响应 `/admin`、`/api/admin/*`、`/api/auth/*`。
+- `ADMIN_BIND` 是**宿主机侧**绑定地址，`127.0.0.1` 表示只有本机反代能进。容器内监听地址固定 `0.0.0.0`（compose 里的 `ADMIN_LISTEN`），不用改。
+- `PUBLIC_ORIGIN` 必须是最终 HTTPS 地址，钉钉回调按它生成；双端口下填管理域名。
+- `ADMIN_NO_AUTH=1`：**免鉴权模式**，打开 `/admin` 直接进，进后台自行配置。仅在管理口只在内网可达（绑回环 + 内网 nginx + 内网域名）时使用；默认 `0` 关闭。
+- `ADMIN_TOKEN` 只在钉钉配好之前过渡用。**钉钉生效后留空即可**。
+- 若 `ADMIN_NO_AUTH=0`（默认）且钉钉和 token 都为空又开了管理口，**服务会直接启动失败**，不会裸奔。
+- `ADMIN_LOGIN_RATE_LIMIT`（默认 10）：每 IP 每分钟后台鉴权失败上限，防暴力破解。
+- `TRUST_PROXY`（默认本机 + RFC1918 内网）：只有来自这些地址的请求才采信 `X-Forwarded-For`。反代与容器同机时默认值已覆盖，**无需修改**；反代在别的网段（如云 SLB `100.64.0.0/10`）时才需追加，否则限流会把所有人当成同一个 IP。
 
 ```bash
 chmod 600 .env
@@ -153,19 +183,34 @@ docker compose logs -f app           # Ctrl+C 退出日志
 
 ### 6. 本机验证
 
+**先验证双端口隔离是否生效**（这是本次改造的核心，务必逐条过）：
+
 ```bash
-curl -fsS http://127.0.0.1:8787/api/ping
+# 业务口：正常页面与接口
+curl -s -o /dev/null -w 'GET /                    -> %{http_code}\n' http://127.0.0.1:8787/
+curl -s -o /dev/null -w 'GET /embed.js            -> %{http_code}\n' http://127.0.0.1:8787/embed.js
+curl -s -o /dev/null -w 'GET /api/ping            -> %{http_code}\n' http://127.0.0.1:8787/api/ping
+
+# 业务口访问后台路径：必须全部 404（隔离生效）
+curl -s -o /dev/null -w 'GET /admin               -> %{http_code}\n' http://127.0.0.1:8787/admin
+curl -s -o /dev/null -w 'GET /api/admin/settings  -> %{http_code}\n' http://127.0.0.1:8787/api/admin/settings
+curl -s -o /dev/null -w 'GET /api/auth/me         -> %{http_code}\n' http://127.0.0.1:8787/api/auth/me
+
+# 管理口：页面正常，接口需鉴权
+curl -s -o /dev/null -w 'GET :8788/admin          -> %{http_code}\n' http://127.0.0.1:8788/admin
+curl -s -o /dev/null -w 'no token (expect 401)    -> %{http_code}\n' http://127.0.0.1:8788/api/admin/settings
+curl -s -o /dev/null -w 'with token (expect 200)  -> %{http_code}\n' \
+  -H "X-Admin-Token: $ADMIN_TOKEN" http://127.0.0.1:8788/api/admin/settings
+```
+
+预期：**业务口 `/admin` 等路径全 404，管理口未带令牌 401、带令牌 200**。任一不符说明 `ADMIN_PORT` 没生效。
+
+```bash
+curl -sS http://127.0.0.1:8787/api/ping
 # 期望：{"success":true,"mode":"app","configured":true,...}
 ```
 
 `configured` 为 `false` 说明 `data/config.json` 的 `apiKey`、`appId`/`model` 没填对。
-
-```bash
-curl -fsS http://127.0.0.1:8787/embed.js | head -3   # 应输出嵌入脚本
-curl -fsSI http://127.0.0.1:8787/ | head -1          # 应返回 200
-curl -fsSI http://127.0.0.1:8787/admin | head -1     # 应返回 200
-curl -fsS http://127.0.0.1:8787/api/auth/me          # dingtalkConfigured 应为 true
-```
 
 再实测一次流式：
 
@@ -177,7 +222,14 @@ curl -N -X POST http://127.0.0.1:8787/api/chat/stream \
 
 应先出现 `event: ready`，随后陆续输出 `data:` 片段。
 
-### 7. HTTPS 反向代理（钉钉登录必需）
+确认 8788 只监听在回环（Docker 下应为 `127.0.0.1:8788->8788/tcp`，不应出现 `0.0.0.0:8788`）：
+
+```bash
+docker compose ps
+ss -lntp | grep 8788
+```
+
+### 7. HTTPS 反向代理（双入口）
 
 服务器没有现成 nginx/网关时：
 
@@ -185,13 +237,20 @@ curl -N -X POST http://127.0.0.1:8787/api/chat/stream \
 apt install -y nginx certbot python3-certbot-nginx
 ```
 
-新建 `/etc/nginx/sites-available/ai-assistant.conf`：
+**两个 server 块：公网只进业务口，管理口只对内网开放。** 新建 `/etc/nginx/sites-available/ai-assistant.conf`：
 
 ```nginx
+# ---------- 入口 A：公网，只放业务面 ----------
 server {
     listen 80;
     server_name ai.example.com;
     client_max_body_size 10m;
+
+    # 后台路径在公网入口直接拒绝，双保险（应用层已返回 404，这里再挡一层）
+    location ^~ /admin      { deny all; }
+    location ^~ /api/admin  { deny all; }
+    location ^~ /api/auth   { deny all; }
+    location ^~ /api/upload { deny all; }
 
     # SSE 流式对话：关缓冲、拉长读超时
     location = /api/chat/stream {
@@ -217,23 +276,60 @@ server {
         proxy_read_timeout 120s;
     }
 }
+
+# ---------- 入口 B：内网，全量（含后台）----------
+server {
+    listen 8443 ssl;
+    server_name admin.example.com;
+
+    ssl_certificate     /etc/nginx/cert/admin.fullchain.pem;
+    ssl_certificate_key /etc/nginx/cert/admin.privkey.pem;
+
+    # 只允许公司网段 / 办公出口 IP 访问
+    allow 10.0.0.0/8;
+    allow 172.16.0.0/12;
+    allow 192.168.0.0/16;
+    # allow <公司公网出口IP>;
+    deny all;
+
+    location / {
+        proxy_pass http://127.0.0.1:8788;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 120s;
+    }
+}
 ```
 
 ```bash
 ln -s /etc/nginx/sites-available/ai-assistant.conf /etc/nginx/sites-enabled/
 nginx -t && systemctl reload nginx
 
-# DNS 指到本机后再签证书
+# 业务域名签证书
 certbot --nginx -d "$DOMAIN" --redirect
+# 管理域名（若走公网 DNS）单独签
+certbot certonly --nginx -d "$ADMIN_DOMAIN"
 ```
 
-公司已有 HTTPS 网关时，把同样两条 location 规则搬过去即可；关键是 `/api/chat/stream` 必须 `proxy_buffering off`、`proxy_read_timeout 300s`，并透传 `X-Forwarded-Host` / `X-Forwarded-Proto`。
+要点：
+
+- **`location ^~ /admin { deny all; }` 是双保险**，不是唯一防线。真正的隔离靠应用层 `ADMIN_PORT`——即使 nginx 配错，8787 上也没有 `/admin` 路由。
+- 管理入口若只在内网用，可直接 `listen 8443 ssl` + 自签证书，不申请公网证书。
+- 公司已有 HTTPS 网关时，把同样两组规则搬过去；`/api/chat/stream` 必须 `proxy_buffering off`、`proxy_read_timeout 300s`。
+- 反代不在默认 `TRUST_PROXY` 网段时（如云 SLB 在 `100.64.0.0/10`），把它的地址加进 `.env` 的 `TRUST_PROXY`，否则限流会把所有访客当成同一个 IP。
 
 验证：
 
 ```bash
+# 公网入口：业务通、后台被挡
 curl -fsS "https://$DOMAIN/api/ping"
-curl -fsSI "https://$DOMAIN/admin" | head -1
+curl -s -o /dev/null -w 'public /admin -> %{http_code}\n' "https://$DOMAIN/admin"   # 期望 403
+
+# 内网入口：后台可访问
+curl -s -o /dev/null -w 'admin /admin  -> %{http_code}\n' "https://$ADMIN_DOMAIN:8443/admin"  # 期望 200
 ```
 
 ### 8. 钉钉登录
@@ -286,13 +382,13 @@ HTTPS 页面只能嵌入 HTTPS 地址，所以本服务必须走上面的 HTTPS 
 ```bash
 cd /opt/ai-assistant
 
-# 更新前备份
+# 更新前备份（data 与 .env 都含密钥，注意保管）
 tar czf "backup-$(date +%F-%H%M).tgz" data .env
 
 git pull
 docker compose up -d --build
 docker compose ps
-curl -fsS "https://$(grep '^PUBLIC_ORIGIN=' .env | cut -d/ -f3)/api/ping"
+curl -fsS http://127.0.0.1:8787/api/ping
 ```
 
 回滚到上一个提交：
@@ -304,6 +400,24 @@ docker compose up -d --build
 ```
 
 `data/` 不在 git 里，更新和回滚都不会动配置。旧镜像可清理：`docker image prune -f`。
+
+**升级后必须复查双端口隔离**（防止新版本把后台路径漏回业务口）：
+
+```bash
+curl -s -o /dev/null -w 'business /admin -> %{http_code}\n' http://127.0.0.1:8787/admin        # 期望 404
+curl -s -o /dev/null -w 'admin /admin    -> %{http_code}\n' http://127.0.0.1:8788/admin        # 期望 200
+ss -lntp | grep 8788                                                                          # 应只见 127.0.0.1:8788
+```
+
+**改配置的三条生效规则（最容易踩）**：
+
+| 改动 | 命令 | 原因 |
+| --- | --- | --- |
+| `.env`（端口 / ADMIN_TOKEN / 钉钉 / 限流） | `docker compose up -d` | 环境变量在**容器创建时**注入，`restart` 不重读 |
+| `data/config.json`（apiKey / appId / systemPrompt） | `docker compose restart app` | bind mount 的运行时文件，重启即重读，**不用重建** |
+| `NODE_IMAGE` / `NPM_REGISTRY`（换镜像源） | `docker compose build --no-cache && docker compose up -d` | 是 build arg，命中缓存不生效 |
+
+改完 `data/config.json` 记得保持属主与权限：`chown -R 1000:1000 data && chmod 600 data/config.json`。
 
 ### 12. 备份、恢复、迁移
 
