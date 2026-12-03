@@ -4,8 +4,7 @@ bailian-proxy/sessions.json
 .env
 /data/
 
-# 部署脚本的参数文件（deploy.sh --init-conf 生成，含令牌与钉钉密钥）
-deploy.conf
+# 部署脚本更新时留下的旧版本（可能含你填的令牌）
 deploy.sh.prev
 deploy.sh.new
 

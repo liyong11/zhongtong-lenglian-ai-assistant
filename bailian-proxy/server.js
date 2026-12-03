@@ -1410,8 +1410,13 @@ if (ADMIN_ENABLED && ADMIN_NO_AUTH) {
 
 server.listen(PORT, () => {
   const cfg = loadConfig();
-  const mode = cfg.appId ? '智能体应用 ' + cfg.appId
-    : cfg.model ? '模型直调 ' + cfg.model : '未配置（等待填写 config.json）';
+  // 这里必须用 isUsable* 判断，不能直接读 cfg.appId 的真假 ——
+  // 模板里的 "你的智能体应用ID（可选）" 是非空字符串，直接读会打印「接入模式 : 智能体应用 你的智能体应用ID」，
+  // 看起来像配好了，实际 configReady() 为 false，一调就失败，排查方向全被带偏。
+  const mode = isUsableAppId(cfg.appId) ? '智能体应用 ' + cfg.appId
+    : isUsableModel(cfg.model) ? '模型直调 ' + cfg.model
+      : cfg.appId || cfg.model ? '占位符未替换（请到后台填真实应用 ID / 模型名）'
+        : '未配置（请到后台「模型设置」填写）';
   console.log('');
   console.log('  中通冷链 AI 智能助理 · 百炼代理已启动');
   console.log('  ─────────────────────────────────────────');
@@ -1459,8 +1464,16 @@ server.listen(PORT, () => {
 if (ADMIN_ENABLED) {
   http.createServer(handleRequest).listen(ADMIN_PORT, ADMIN_BIND, () => {
     console.log('  管理监听 : ' + ADMIN_BIND + ':' + ADMIN_PORT + '（公共端口已屏蔽后台路径）');
+    // 容器内固定监听 0.0.0.0（否则 docker-proxy 转发不进来），真正的隔离在宿主机绑定地址上。
+    // 所以这里只提醒「确认宿主机侧绑定」，不能断言「后台已对外可达」—— 那样在 Docker 部署下是误报。
     if (ADMIN_BIND === '0.0.0.0') {
-      console.warn('  [警告] 管理口监听 0.0.0.0，后台已对外可达。生产环境请改用具体内网网卡 IP。');
+      if (process.env.DATA_DIR || process.env.DOCKER_CONTAINER) {
+        console.log('  [提示] 容器内监听 0.0.0.0 属正常（docker-proxy 需要）。');
+        console.log('  宿主机侧的绑定地址决定实际可达范围，用 docker port 或 ss -lntp 确认：');
+        console.log('    期望只见 127.0.0.1:' + ADMIN_PORT + ' 或某个内网网卡 IP，不应是 0.0.0.0。');
+      } else {
+        console.warn('  [警告] 管理口监听 0.0.0.0，同网段/公网均可直连。生产环境请改用具体内网网卡 IP。');
+      }
     }
   });
 }

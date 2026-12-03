@@ -8,7 +8,6 @@
 #   sudo ./deploy.sh --config-only  只重建容器，不构建镜像（改 .env 后用）
 #   sudo ./deploy.sh --upgrade      拉最新代码 + 重建镜像 + 重启
 #   sudo ./deploy.sh --reset        删容器和镜像后全量重建（data/ 保留）
-#   sudo ./deploy.sh --init-conf    把顶部参数导出成同目录 deploy.conf（之后随便换脚本）
 #   sudo ./deploy.sh --help         看这段说明
 #
 set -euo pipefail
@@ -65,40 +64,20 @@ NODE_IMAGE="docker.m.daocloud.io/library/node:22-alpine"
 # ============================================================================
 #                         ↑↑↑ 以上是全部可调项 ↑↑↑
 # ============================================================================
-# 上面是「默认值」。如果脚本同目录下存在 deploy.conf，会用它的内容覆盖上面的值。
-# 这样替换脚本（手工覆盖 / 仓库更新 / 重新下载）都不会丢你的参数 ——
-# 参数只活在 deploy.conf 里，和脚本彻底分开。
-# 第一次跑时加 --init-conf 就能把当前参数导出一份 deploy.conf。
+# 这些参数只在「首次部署」和「--reset」时用来生成 .env。
+# .env 一旦存在，脚本就不再碰它 —— 后续改配置请直接改 INSTALL_DIR/.env，
+# 然后 docker compose up -d（或用 --config-only）。
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT_SELF="$SCRIPT_DIR/$(basename "$0")"
-CONF_FILE="$SCRIPT_DIR/deploy.conf"
-if [ -f "$CONF_FILE" ]; then
-  # deploy.conf 是被 source 执行的（不是解析），所以先挡一层：
-  # 只允许「# 注释 / 空行 / KEY=VALUE」，且赋值右侧不许出现 $( 或反引号。
-  # 这样即使有人往里粘了别的东西，也不会在 root 下被当命令跑掉。
-  _cbad="$(grep -nvE '^[[:space:]]*(#|$|[A-Za-z_][A-Za-z0-9_]*=)' "$CONF_FILE" 2>/dev/null | head -3 || true)"
-  _ccmd="$(grep -nE '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*=.*(\$\(|`)' "$CONF_FILE" 2>/dev/null | head -3 || true)"
-  if [ -n "$_cbad" ] || [ -n "$_ccmd" ]; then
-    printf '\033[31m[失败]\033[0m %s 里有不像参数的内容，为免误执行命令已中止：\n' "$CONF_FILE" >&2
-    [ -n "$_cbad" ] && printf '%s\n' "$_cbad" | sed 's/^/    /' >&2
-    [ -n "$_ccmd" ] && printf '%s\n' "$_ccmd" | sed 's/^/    /' >&2
-    printf '    该文件只应含 KEY="VALUE" 赋值行与 # 注释。\n' >&2
-    exit 1
-  fi
-  # shellcheck disable=SC1090
-  . "$CONF_FILE"
-fi
 
 MODE="deploy"
-INIT_CONF=0
 for arg in "$@"; do
   case "$arg" in
     --upgrade)     MODE="upgrade" ;;
     --config-only) MODE="config" ;;
     --reset)       MODE="reset" ;;
-    --init-conf)   INIT_CONF=1 ;;
     -h|--help)     sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) printf '未知参数: %s\n可用: --upgrade / --config-only / --reset / --init-conf / --help\n' "$arg" >&2; exit 2 ;;
+    *) printf '未知参数: %s\n可用: --upgrade / --config-only / --reset / --help\n' "$arg" >&2; exit 2 ;;
   esac
 done
 
@@ -107,41 +86,6 @@ info() { printf '%s[信息]%s %s\n' "$C_INFO" "$C_END" "$*"; }
 ok()   { printf '%s[完成]%s %s\n' "$C_OK" "$C_END" "$*"; }
 warn() { printf '%s[注意]%s %s\n' "$C_WARN" "$C_END" "$*"; }
 die()  { printf '%s[失败]%s %s\n' "$C_ERR" "$C_END" "$*" >&2; exit 1; }
-
-# ---------- 参数导出：--init-conf ----------
-# 把本脚本顶部的参数区原样导出成 deploy.conf，放在脚本同目录。
-# 之后脚本读参数只认 deploy.conf，于是「换脚本」和「保参数」彻底解耦：
-# 仓库更新、手工覆盖、重新下载新版 deploy.sh，你的参数都不受影响。
-# 这一段要放在任何 docker 检查之前 —— 导出参数不需要 docker。
-if [ "$INIT_CONF" = "1" ]; then
-  if [ -f "$CONF_FILE" ]; then
-    info "$CONF_FILE 已存在，参数已经在独立文件里了，无需再导出。"
-    info "想重置成本脚本的默认值：先备份再删掉它，然后重跑 --init-conf。"
-    exit 0
-  fi
-  awk '/^#.*↓↓↓ 在这里改你的参数/{flag=1; next} /^#.*↑↑↑ 以上是全部可调项/{flag=0} flag' \
-      "$SCRIPT_SELF" > "$CONF_FILE.tmp" 2>/dev/null || true
-  if [ ! -s "$CONF_FILE.tmp" ]; then
-    rm -f "$CONF_FILE.tmp"
-    die "没能从 $SCRIPT_SELF 里提取参数区（脚本结构可能被别人改过），请手动新建 deploy.conf"
-  fi
-  {
-    echo "# deploy.sh 的参数文件 —— 与脚本分离，换脚本不丢参数。"
-    echo "# 由 '$SCRIPT_SELF --init-conf' 生成于 $(date '+%Y-%m-%d %H:%M:%S')"
-    echo "#"
-    echo "# 用法：本文件放在 deploy.sh 同目录即自动生效，优先级高于脚本顶部默认值。"
-    echo "#       改完直接重跑脚本（--config-only 即可让 .env 与容器跟上新值）。"
-    echo "# 注意：只写 KEY=\"VALUE\" 形式的赋值行；这是被 source 执行的，别写命令。"
-    echo "#"
-    cat "$CONF_FILE.tmp"
-  } > "$CONF_FILE"
-  rm -f "$CONF_FILE.tmp"
-  chmod 600 "$CONF_FILE"
-  ok "参数已导出 → ${CONF_FILE}（权限 600）"
-  echo "  以后 $CONF_FILE 就是你的参数唯一来源，脚本随便换。"
-  echo "  想让新值进到 .env 并重启容器：sudo ./deploy.sh --config-only"
-  exit 0
-fi
 
 # 权限包装：root 直接跑，普通用户走 sudo
 if [ "$(id -u)" -eq 0 ]; then
@@ -203,12 +147,11 @@ fetch_code() {
 # 代码是否真的发生了变化：决定后面要不要重建镜像
 CODE_UPDATED=0
 
-# 更新代码会把 $INSTALL_DIR/deploy.sh 一起覆盖成仓库版本。
-# 如果参数还在脚本顶部（没有 deploy.conf），这里先把参数区留一份，更新完再还原。
-# 已经有 deploy.conf 的，参数不在脚本里，这一段就不需要了 —— 直接跳过。
-PARAMS_BEGIN='# ============================================================================'
+# 更新代码会把 $INSTALL_DIR/deploy.sh 一起覆盖成仓库版本，顶部参数就丢了。
+# 参数只在 --reset 时用得到（其他模式不重写 .env），但那时丢参数会拿默认值重建 .env，
+# 后果不轻（ADMIN_NO_AUTH / PUBLIC_SCHEME 被改回默认），所以还是留一份还原。
 SAVED_PARAMS=""
-if [ ! -f "$CONF_FILE" ] && [ -f "$SCRIPT_SELF" ]; then
+if [ -f "$SCRIPT_SELF" ]; then
   SAVED_PARAMS="$(mktemp)"
   # 取「↓↓↓ 在这里改你的参数 ↓↓↓」到「↑↑↑ 以上是全部可调项 ↑↑↑」之间的内容
   awk '/^#.*↓↓↓ 在这里改你的参数/{flag=1; next} /^#.*↑↑↑ 以上是全部可调项/{flag=0} flag' "$SCRIPT_SELF" > "$SAVED_PARAMS" 2>/dev/null || true
@@ -216,13 +159,11 @@ fi
 # 退出时清掉临时文件
 trap '[ -n "${SAVED_PARAMS:-}" ] && rm -f "$SAVED_PARAMS"' EXIT
 restore_params() {
-  # 参数已经在 deploy.conf 里，脚本里那份不重要，不用还原
-  [ -f "$CONF_FILE" ] && return 0
   # 把用户填的参数区还原到新拉下来的 deploy.sh 里
   [ -s "${SAVED_PARAMS:-}" ] || return 0
   local target="$INSTALL_DIR/deploy.sh"
   [ -f "$target" ] || return 0
-  # 新文件里同样两行标记存在才替换，避免结构变了乱插
+  # 两行标记都在才替换，避免结构变了乱插
   grep -q '^#.*↓↓↓ 在这里改你的参数' "$target" && grep -q '^#.*↑↑↑ 以上是全部可调项' "$target" || {
     warn "新版 deploy.sh 结构已变，参数未自动还原，请手动核对顶部变量"
     return 0
@@ -232,7 +173,7 @@ restore_params() {
     /^#.*↑↑↑ 以上是全部可调项/ { skip=0 }
     !skip { print }
   ' "$target" > "$target.new" && mv "$target.new" "$target" && chmod +x "$target"
-  ok "已把你填的参数还原到新的 deploy.sh（原脚本留存于 deploy.sh.prev）"
+  ok "已把你填的参数还原到 $INSTALL_DIR/deploy.sh"
 }
 
 if [ ! -f "$INSTALL_DIR/docker-compose.yml" ]; then
@@ -292,24 +233,44 @@ fi
 cd "$INSTALL_DIR" || die "进不去 $INSTALL_DIR"
 
 # ---------- 2. 写 .env ----------
+# 规则只有一条：.env 已存在就绝不动它，除非你明确要 --reset。
+#   .env 不存在        → 生成（首次部署）
+#   --reset            → 重写（全量重建＝重新部署，旧文件先备份）
+#   其他所有情况        → 跳过。--config-only / --upgrade / 普通 deploy 都一样
+# 原因：.env 是运维手改的配置文件。脚本每次跑都按顶部默认值覆盖它，
+# 等于把人改的限流、令牌、PUBLIC_SCHEME 静默冲回默认 —— 这是最坑的一类事故。
+# 要让改动生效，改完 .env 自己 docker compose up -d 即可，不需要脚本参与。
 ENV_FILE="$INSTALL_DIR/.env"
-if [ -f "$ENV_FILE" ]; then
-  cp "$ENV_FILE" "$ENV_FILE.bak.$(date +%Y%m%d%H%M%S)"
-  info "已备份旧 .env"
-  # 本步是「覆盖」不是「合并」：脚本顶部的值会盖掉服务器上改过的值。
-  # 下面几个开关一旦被静默改回，后果比较重（后台失去鉴权 / 钉钉回调失败），单独提示。
-  _old_auth="$(grep -E '^ADMIN_NO_AUTH=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" || true)"
-  _old_scheme="$(grep -E '^PUBLIC_SCHEME=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" || true)"
-  if [ -n "$_old_auth" ] && [ "$_old_auth" != "$ADMIN_NO_AUTH" ]; then
-    warn "ADMIN_NO_AUTH 将被覆盖：服务器上原值 ${_old_auth} → 脚本顶部值 ${ADMIN_NO_AUTH}"
-    if [ "$ADMIN_NO_AUTH" = "1" ] && [ "$_old_auth" = "0" ]; then
-      warn "  这是从「有鉴权」降级为「免鉴权」，后台将不再校验登录。若不想这样，先把脚本顶部改成 0。"
+WRITE_ENV=0
+if [ ! -f "$ENV_FILE" ]; then
+  WRITE_ENV=1
+  info ".env 不存在，按脚本顶部参数生成"
+elif [ "$MODE" = "reset" ]; then
+  WRITE_ENV=1
+  info "--reset：按脚本顶部参数重写 .env（旧文件已备份）"
+else
+  info "跳过 .env 生成（已存在则不改动；要重写用 --reset）"
+fi
+
+if [ "$WRITE_ENV" = "1" ]; then
+  if [ -f "$ENV_FILE" ]; then
+    _bak="$ENV_FILE.bak.$(date +%Y%m%d%H%M%S)"
+    cp "$ENV_FILE" "$_bak"
+    info "已备份旧 .env → $(basename "$_bak")"
+    # 本步是「覆盖」不是「合并」：脚本顶部的值会盖掉服务器上改过的值。
+    # 下面几个开关一旦被静默改回，后果比较重（后台失去鉴权 / 钉钉回调失败），单独提示。
+    _old_auth="$(grep -E '^ADMIN_NO_AUTH=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" || true)"
+    _old_scheme="$(grep -E '^PUBLIC_SCHEME=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" || true)"
+    if [ -n "$_old_auth" ] && [ "$_old_auth" != "$ADMIN_NO_AUTH" ]; then
+      warn "ADMIN_NO_AUTH 将被覆盖：服务器上原值 ${_old_auth} → 脚本顶部值 ${ADMIN_NO_AUTH}"
+      if [ "$ADMIN_NO_AUTH" = "1" ] && [ "$_old_auth" = "0" ]; then
+        warn "  这是从「有鉴权」降级为「免鉴权」，后台将不再校验登录。若不想这样，先停手改脚本顶部为 0。"
+      fi
+    fi
+    if [ -n "$_old_scheme" ] && [ "$_old_scheme" != "$PUBLIC_SCHEME" ]; then
+      warn "PUBLIC_SCHEME 将被覆盖：服务器上原值 '${_old_scheme}' → 脚本顶部值 '${PUBLIC_SCHEME}'"
     fi
   fi
-  if [ -n "$_old_scheme" ] && [ "$_old_scheme" != "$PUBLIC_SCHEME" ]; then
-    warn "PUBLIC_SCHEME 将被覆盖：服务器上原值 '${_old_scheme}' → 脚本顶部值 '${PUBLIC_SCHEME}'"
-  fi
-fi
 cat > "$ENV_FILE" <<EOF
 # 由 deploy.sh 生成于 $(date '+%Y-%m-%d %H:%M:%S')
 # 改完必须 docker compose up -d 才生效（restart 不重读 .env）
@@ -347,14 +308,27 @@ ACCESS_LOG_SKIP_PING=$ACCESS_LOG_SKIP_PING
 NPM_REGISTRY=$NPM_REGISTRY
 NODE_IMAGE=$NODE_IMAGE
 EOF
-chmod 600 "$ENV_FILE"
-ok ".env 已写入（600）"
+  chmod 600 "$ENV_FILE"
+  ok ".env 已写入（600）"
+fi
+
+# 参数校验读的是 .env 的实际内容，不是脚本变量 ——
+# 这样 --config-only / --upgrade 拿你手改的 .env 也能被正确拦住。
+_env_get() {
+  grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r' \
+    | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+}
+CHK_NO_AUTH="$(_env_get ADMIN_NO_AUTH)"
+CHK_TOKEN="$(_env_get ADMIN_TOKEN)"
+CHK_DT_KEY="$(_env_get DINGTALK_APP_KEY)"
+CHK_DT_SEC="$(_env_get DINGTALK_APP_SECRET)"
+CHK_DT_CORP="$(_env_get DINGTALK_CORP_ID)"
 
 # 提前拦住必然启动失败的组合
-if [ "$ADMIN_NO_AUTH" != "1" ] && [ -z "$ADMIN_TOKEN" ] \
-   && { [ -z "$DINGTALK_APP_KEY" ] || [ -z "$DINGTALK_APP_SECRET" ] || [ -z "$DINGTALK_CORP_ID" ]; }; then
-  die "ADMIN_NO_AUTH=0，但 ADMIN_TOKEN 和钉钉凭据都不完整，服务会拒绝启动。
-       要免鉴权 → ADMIN_NO_AUTH=1；要令牌 → 填 ADMIN_TOKEN。"
+if [ "$CHK_NO_AUTH" != "1" ] && [ -z "$CHK_TOKEN" ] \
+   && { [ -z "$CHK_DT_KEY" ] || [ -z "$CHK_DT_SEC" ] || [ -z "$CHK_DT_CORP" ]; }; then
+  die "ADMIN_NO_AUTH 不是 1，但 ADMIN_TOKEN 和钉钉凭据都不完整，服务会拒绝启动。
+       要免鉴权 → .env 里 ADMIN_NO_AUTH=1；要令牌 → 填 ADMIN_TOKEN。"
 fi
 
 # ---------- 3. 初始化 data ----------
@@ -452,17 +426,15 @@ info "生效参数（取自启动日志）"
 dc logs app 2>&1 | grep -E "限流|可信反代|SSE|体积|后台会话|监听|鉴权|对外域名|外部协议" | sed 's/^/    /' || true
 
 # 钉钉登录 + 没配 PUBLIC_SCHEME → 回调地址可能按 http 推导，钉钉会报 redirect_uri 不匹配
-if [ -n "$DINGTALK_APP_KEY" ] && [ -z "$PUBLIC_SCHEME" ]; then
+# 判断读 .env 实际值：--config-only / --upgrade 时脚本变量不一定等于 .env 内容
+_envkey="$(grep -E '^DINGTALK_APP_KEY=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r')"
+_envscheme="$(grep -E '^PUBLIC_SCHEME=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r')"
+if [ -n "$_envkey" ] && [ -z "$_envscheme" ]; then
   echo
   warn "已配置钉钉登录，但 PUBLIC_SCHEME 为空。"
   echo "    若 nginx 是 HTTPS 入口且未传 X-Forwarded-Proto（标准模板通常如此），"
   echo "    回调地址会被推导成 http://，钉钉报 redirect_uri 不匹配。"
-  if [ -f "$CONF_FILE" ]; then
-    echo "    修法：$CONF_FILE 里设 PUBLIC_SCHEME=\"https\"，然后 sudo ./deploy.sh --config-only"
-  else
-    echo "    修法：本脚本顶部 PUBLIC_SCHEME=\"https\"，或 .env 里加 PUBLIC_SCHEME=https，"
-    echo "          然后 sudo ./deploy.sh --config-only"
-  fi
+  echo "    修法：$ENV_FILE 里加 PUBLIC_SCHEME=https，然后 cd $INSTALL_DIR && sudo docker compose up -d"
 fi
 
 # ---------- 7. 验证隔离 ----------
@@ -486,6 +458,7 @@ echo "============================================================"
 printf '%s部署完成%s\n' "$C_OK" "$C_END"
 echo "============================================================"
 echo "  部署目录 : $INSTALL_DIR"
+echo "  配置文件 : $INSTALL_DIR/.env"
 echo "  业务口   : http://127.0.0.1:${APP_PORT}"
 echo "  管理口   : http://127.0.0.1:${ADMIN_PORT}/admin"
 echo
@@ -496,14 +469,8 @@ if grep -Eq '"apiKey"[[:space:]]*:[[:space:]]*(""|"sk-你的)' "$INSTALL_DIR/dat
   echo "    保存后立即生效，不用重启容器。"
   echo
 fi
-if [ -f "$CONF_FILE" ]; then
-  echo "  改参数：编辑 $CONF_FILE 后 sudo ./deploy.sh --config-only"
-else
-  echo "  改参数：编辑 $INSTALL_DIR/.env 后 cd $INSTALL_DIR && sudo docker compose up -d"
-  echo "          或改本脚本顶部变量后重跑 sudo ./deploy.sh --config-only"
-  echo "  建议：先 sudo ./deploy.sh --init-conf 把参数抽成 deploy.conf，"
-  echo "        之后换新版脚本不会丢参数。"
-fi
+echo "  改配置：编辑 $INSTALL_DIR/.env，然后 sudo docker compose -f $INSTALL_DIR/docker-compose.yml up -d"
+echo "          （或 sudo ./deploy.sh --config-only，等价且不动 .env 内容）"
 echo
 echo "  常用："
 echo "    sudo docker compose -f $INSTALL_DIR/docker-compose.yml ps"
