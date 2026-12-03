@@ -19,6 +19,8 @@ services:
       # 容器内监听地址必须是 0.0.0.0，否则 docker-proxy 无法转发；
       # 真正的隔离靠下面 ports 里的「宿主机绑定地址」，不要改这里
       ADMIN_LISTEN: 0.0.0.0
+      # 对外域名：留空即可（默认）。纯后端服务，域名由前面的 nginx 决定，
+      # 需要域名的场景按 Host / X-Forwarded-Host 自动推导
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
       # 业务口限流：窗口秒数 + 每窗口次数，两个都按需调。设 0 表示不限制次数
       CHAT_RATE_WINDOW: ${CHAT_RATE_WINDOW:-60}

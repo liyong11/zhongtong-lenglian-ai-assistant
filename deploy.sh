@@ -23,7 +23,11 @@ APP_PORT="8787"                              # 业务口：气泡 / embed.js / �
 APP_BIND="0.0.0.0"                           # 前面有同机 nginx 时建议改 127.0.0.1
 ADMIN_PORT="8788"                            # 管理口：/admin 与后台接口
 ADMIN_BIND="127.0.0.1"                       # 管理口绑定地址，保持回环最安全
-PUBLIC_ORIGIN="https://ai.example.com"       # 最终对外 HTTPS 地址（用钉钉必须填对）
+
+# 对外域名：不用填。本服务是纯后端，域名由前面的 nginx 决定，
+# 回调地址等需要域名的场景会按 nginx 传的 Host / X-Forwarded-Host 自动推导。
+# 只在「反代不透传 Host 头」这类异常情况下才需要手动固定，例：https://ai.example.com
+PUBLIC_ORIGIN=""                             # 留空即可
 
 ADMIN_NO_AUTH="1"                            # 1 = 打开 /admin 直接进（管理口仅内网时用）
 ADMIN_TOKEN=""                               # 不用钉钉又不想免鉴权时填随机串

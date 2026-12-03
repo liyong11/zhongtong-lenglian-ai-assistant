@@ -57,7 +57,7 @@ pnpm start          # 启动代理，默认端口 8787（PORT 环境变量可覆
 ```bash
 curl -fsSL https://raw.githubusercontent.com/liyong11/zhongtong-lenglian-ai-assistant/main/deploy.sh -o deploy.sh
 chmod +x deploy.sh
-vi deploy.sh      # 只改顶部 INSTALL_DIR / PUBLIC_ORIGIN / APP_BIND 等十来个变量
+vi deploy.sh      # 只改顶部 INSTALL_DIR / APP_BIND 等几个变量
 sudo ./deploy.sh
 ```
 
@@ -128,7 +128,9 @@ APP_BIND=127.0.0.1                 # 只给本机反代；直接 HTTP 调试时�
 ADMIN_PORT=8788
 ADMIN_BIND=127.0.0.1               # 只绑宿主回环，公网不可达；内网其他机器要直连改成具体内网网卡 IP
 
-PUBLIC_ORIGIN=https://admin.example.com   # 钉钉回调地址的域名（管理域名）
+# 对外域名：不用填。本服务是纯后端，域名由前面的 nginx 决定，
+# 需要域名的地方（如钉钉回调）会按 nginx 传的 Host / X-Forwarded-Host 自动推导
+PUBLIC_ORIGIN=
 
 # 免鉴权：1 = 打开 /admin 直接进，进后台自行配置（仅限管理口只在内网可达时使用）
 ADMIN_NO_AUTH=1
@@ -143,7 +145,7 @@ DINGTALK_CORP_ID=dingxxxx
 
 - `ADMIN_PORT` 设了就启用双端口：业务口不再响应 `/admin`、`/api/admin/*`、`/api/auth/*`。
 - `ADMIN_BIND` 是**宿主机侧**绑定地址，`127.0.0.1` 表示只有本机反代能进。容器内监听地址固定 `0.0.0.0`（compose 里的 `ADMIN_LISTEN`），不用改。
-- `PUBLIC_ORIGIN` 必须是最终 HTTPS 地址，钉钉回调按它生成；双端口下填管理域名。
+- `PUBLIC_ORIGIN` **选填，一般不用填**。本服务是纯后端，域名归前面的 nginx 管：钉钉回调地址按请求头 `Host` / `X-Forwarded-Host` + `X-Forwarded-Proto` 动态推导。只有反代不透传 `Host` 这类异常情况才需要手动固定，如 `https://ai.example.com`。
 - `ADMIN_NO_AUTH=1`：**免鉴权模式**，打开 `/admin` 直接进，进后台自行配置。仅在管理口只在内网可达（绑回环 + 内网 nginx + 内网域名）时使用；默认 `0` 关闭。
 - `ADMIN_TOKEN` 只在钉钉配好之前过渡用。**钉钉生效后留空即可**。
 - 若 `ADMIN_NO_AUTH=0`（默认）且钉钉和 token 都为空又开了管理口，**服务会直接启动失败**，不会裸奔。
@@ -360,7 +362,7 @@ curl -s -o /dev/null -w 'admin /admin  -> %{http_code}\n' "https://$ADMIN_DOMAIN
 ### 8. 钉钉登录
 
 1. 钉钉开放平台创建企业内部应用，拿到 `AppKey`、`AppSecret`、企业 `CorpId`，填进 `.env` 的 `DINGTALK_APP_KEY` / `DINGTALK_APP_SECRET` / `DINGTALK_CORP_ID`。
-2. 「登录与分享」→ 授权回调地址填：`https://$DOMAIN/api/auth/dingtalk/callback`，必须与 `PUBLIC_ORIGIN` 完全一致。
+2. 「登录与分享」→ 授权回调地址填：`https://$DOMAIN/api/auth/dingtalk/callback`，其中 `$DOMAIN` 就是你 nginx 上的域名。服务端会按 `Host` / `X-Forwarded-Host` 自动推导出同一个地址，所以 `.env` 里**不需要**再写一遍域名。
 3. 「安全设置」→ 服务器出口 IP：填服务器公网出口 IP（容器走宿主机 NAT）：
    ```bash
    curl -s ifconfig.me
@@ -477,7 +479,7 @@ docker compose up -d
 | app 起不来，日志 `EACCES /data` | `chown -R 1000:1000 data` 后 `docker compose restart app` |
 | `/api/ping` 的 `configured` 为 false | `data/config.json` 没填 `apiKey` 或没填 `appId`/`model`；改完 `docker compose restart app` |
 | 后台没让登录就进去了 | `ADMIN_TOKEN` 为空且钉钉没配置成功；先配钉钉或临时设 token，别把后台裸奔在公网 |
-| 扫码报 redirect_uri 错误 | 回调地址必须 HTTPS 且与 `PUBLIC_ORIGIN`、开放平台登记三者完全一致 |
+| 扫码报 redirect_uri 错误 | 回调地址必须是 HTTPS，且与钉钉后台登记的一致。服务端按 `Host` / `X-Forwarded-Host` 推导，nginx 没传这两个头就会推错（日志有 `推导不出回调域名` 警告），此时可显式设 `PUBLIC_ORIGIN` 兜底 |
 | 钉钉报 `60020` | 钉钉后台「服务器出口 IP」没加宿主机公网 IP |
 | 扫码后没有任何反应 | 检查 `DINGTALK_CORP_ID`、应用权限、应用是否已发布 |
 | 回答不逐字输出 | 反代少了 `proxy_buffering off` 或 `proxy_read_timeout 300s` |
@@ -530,7 +532,7 @@ docker compose up -d           # 再启动
 https://你的域名/api/auth/dingtalk/callback
 ```
 
-回调地址由服务端按请求来源自动推导（反代场景读取 `X-Forwarded-Proto/Host`），也可用 `PUBLIC_ORIGIN` 环境变量固定。本地开发时 localhost 未登记回调，扫码会提示 redirect_uri 错误，属预期；可在钉钉后台临时添加内网穿透地址调试。
+回调地址由服务端按请求来源自动推导（读取 `Host` / `X-Forwarded-Host` 与 `X-Forwarded-Proto`），**不需要配域名**。只有反代不透传 `Host` 时才用 `PUBLIC_ORIGIN` 手动固定。本地开发时 localhost 未登记回调，扫码会提示 redirect_uri 错误，属预期；可在钉钉后台临时添加内网穿透地址调试。
 
 **同时检查应用的服务器出口 IP 白名单**（应用开发 → 安全设置 → 服务器出口IP）：钉钉企业内部应用的 topapi（免登、unionId 换姓名）有 IP 白名单限制，部署服务器的公网出口 IP 必须加入，否则报 `60020 访问ip不在白名单之中`。
 
@@ -543,7 +545,7 @@ https://你的域名/api/auth/dingtalk/callback
 | `PORT` | `8787` | 服务端口：气泡、后台、嵌入脚本 |
 | `ADMIN_TOKEN` | 空 | 过渡用后台令牌；钉钉配好后不需要。钉钉和 token 都为空时后台开放，仅限本机/调试 |
 | `DATA_DIR` | `server.js` 所在目录 | 运行时数据目录（config/sidebar/sessions/uploads）；Docker 固定 `/data` |
-| `PUBLIC_ORIGIN` | 空 | 钉钉回调使用的固定 HTTPS 地址，如 `https://ai.example.com` |
+| `PUBLIC_ORIGIN` | 空 | **选填**。纯后端不需要域名，按 nginx 传的 `Host` / `X-Forwarded-Host` 自动推导；仅在反代不透传 `Host` 时手动固定 |
 | `DINGTALK_APP_KEY` / `DINGTALK_APP_SECRET` / `DINGTALK_CORP_ID` | 空 | 钉钉凭据；`config.json` 对应字段非空时以 `config.json` 为准 |
 | `CHAT_RATE_WINDOW` | `60` | 对话限流窗口（秒） |
 | `CHAT_RATE_LIMIT` | `120` | 每窗口每 IP 请求上限，`0` 关闭 |

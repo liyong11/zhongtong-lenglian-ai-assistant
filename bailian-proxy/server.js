@@ -232,10 +232,12 @@ function destroySession(req) {
   }
 }
 // 会话 Cookie：HttpOnly 防 XSS 读取，SameSite=Lax 防跨站携带，HTTPS 场景补 Secure 防明文回传
-// 是否 HTTPS 由 PUBLIC_ORIGIN 或反代头判断，避免纯 HTTP 内网部署时 Cookie 被浏览器丢弃
+// 是否 HTTPS 按反代头判断。本服务是纯后端，域名由前面的 nginx 决定，自己不需要知道域名。
+// 反代没传 X-Forwarded-Proto 时可用 PUBLIC_ORIGIN 兜底（选填，不填也能正常跑）。
 function isHttps(req) {
-  if (String(process.env.PUBLIC_ORIGIN || '').toLowerCase().startsWith('https://')) return true;
-  return String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https';
+  const xfp = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (xfp) return xfp === 'https';
+  return String(process.env.PUBLIC_ORIGIN || '').toLowerCase().startsWith('https://');
 }
 function sessionCookieFlags(req) {
   return 'Path=/; HttpOnly; SameSite=Lax' + (isHttps(req) ? '; Secure' : '');
@@ -879,10 +881,16 @@ async function handleRequest(req, res) {
     const state = crypto.randomBytes(16).toString('hex');
     loginStates.set(state, { redirect: redirect, expires: Date.now() + ADMIN_LOGIN_STATE_TTL_SEC * 1000 });
     setTimeout(() => loginStates.delete(state), ADMIN_LOGIN_STATE_TTL_SEC * 1000);
-    // 回调地址按请求来源推导（反代场景读 X-Forwarded-*），必须与钉钉开放平台「授权回调地址」完全一致
+    // 回调地址按请求来源推导（反代场景读 X-Forwarded-*），必须与钉钉开放平台「授权回调地址」完全一致。
+    // 域名归前面的 nginx 管，本服务不存域名：nginx 传 Host / X-Forwarded-Host 即可推导出来。
+    // PUBLIC_ORIGIN 是选填兜底，只在反代没透传 Host 的异常情况下用。
     const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
-    const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:' + PORT);
-    const origin = (process.env.PUBLIC_ORIGIN || proto + '://' + host).replace(/\/+$/, '');
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+    const derived = host ? proto + '://' + host : '';
+    const origin = String(process.env.PUBLIC_ORIGIN || derived || ('http://localhost:' + PORT)).replace(/\/+$/, '');
+    if (!derived && !process.env.PUBLIC_ORIGIN) {
+      console.warn('[auth] 推导不出回调域名：反代未传 Host / X-Forwarded-Host。');
+    }
     const callbackUrl = origin + '/api/auth/dingtalk/callback';
     send(res, 200, { success: true, url: dingtalk.getQrConnectUrl(callbackUrl, state, dingtalkCfg(cfg).appKey) });
     return;
@@ -1294,6 +1302,9 @@ server.listen(PORT, () => {
         ? '钉钉登录已启用（管理员 ' + bootAdmins.length + ' 人，其余钉钉用户禁止登录）'
         : '钉钉登录已启用（未配置管理员，登录后请到「人员设置」勾选）'
       : ADMIN_TOKEN ? '已启用 ADMIN_TOKEN' : '未启用（仅建议本地/内网使用）'));
+  console.log('  对外域名 : ' + (process.env.PUBLIC_ORIGIN
+    ? process.env.PUBLIC_ORIGIN + '（PUBLIC_ORIGIN 固定）'
+    : '未设置（按反代 Host / X-Forwarded-Host 动态推导，纯后端推荐这样）'));
   console.log('  对话限流 : ' + (RATE_LIMIT > 0
     ? '每 IP ' + RATE_LIMIT + ' 次 / ' + (RATE_WINDOW_MS / 1000) + ' 秒'
     : '未启用'));
