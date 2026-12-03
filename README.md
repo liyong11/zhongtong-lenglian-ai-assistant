@@ -265,6 +265,23 @@ apt install -y nginx certbot python3-certbot-nginx
 
 **两个 server 块：公网只进业务口，管理口只对内网开放。** 新建 `/etc/nginx/sites-available/ai-assistant.conf`：
 
+> **必须转发的四个头**（每个 `location` 都要有）：
+>
+> ```nginx
+> proxy_set_header Host              $host;                        # 域名，钉钉回调要用
+> proxy_set_header X-Real-IP         $remote_addr;                 # 真实客户端 IP，限流分桶要用
+> proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;   # 链路回溯
+> proxy_set_header X-Forwarded-Proto $scheme;                      # 协议，判断是否加 Cookie Secure
+> ```
+>
+> **`X-Forwarded-Proto` 容易漏，但漏了会踩两个坑**：
+> 1. Cookie 少一层 `Secure` 保护（功能正常，只是安全性打折）；
+> 2. **钉钉回调地址会被推导成 `http://`，扫码直接报 `redirect_uri` 不匹配**。
+>
+> 不想加这个头时有两个替代方案：用 `$http_host` 代替 `$host`（Host 会带 `:443`，程序能反推协议），或直接设 `PUBLIC_ORIGIN=https://你的域名`。
+>
+> `X-Forwarded-Host` 不是必需的（有 `Host` 就够），但一起带上无害，可作兼容。
+
 ```nginx
 # ---------- 入口 A：公网，只放业务面 ----------
 server {
@@ -283,6 +300,7 @@ server {
         proxy_pass http://127.0.0.1:8787;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -296,6 +314,7 @@ server {
         proxy_pass http://127.0.0.1:8787;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -322,6 +341,7 @@ server {
         proxy_pass http://127.0.0.1:8788;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -552,6 +572,8 @@ https://你的域名/api/auth/dingtalk/callback
 | `CHAT_RATE_EXEMPT` | 空 | 限流豁免的 IP / CIDR（逗号分隔），用于办公网 NAT 共用出口 IP 场景；豁免只跳过每 IP 计数，`SSE_MAX_CONCURRENT` 仍然生效 |
 | `ADMIN_LOGIN_RATE_LIMIT` | `10` | 每 IP 每分钟后台鉴权失败上限，防暴力破解，`0` 关闭 |
 | `SSE_MAX_CONCURRENT` | `100` | 全局 SSE 流并发上限，超出返回 429「咨询人数较多」；2核4G 机器可调到 50~100 |
+| `ACCESS_LOG` | 开启 | 设为 `0` 关闭访问日志 |
+| `ACCESS_LOG_SKIP_PING` | `1` | `/api/ping` 健康检查不记日志，避免刷屏；设 `0` 则记录 |
 | `SSE_TIMEOUT_SEC` | `120` | 单条流的生命周期上限（秒），超时强制断开 |
 | `MAX_BODY_MB` | `8` | JSON 请求体上限（MB） |
 | `MAX_UPLOAD_MB` | `2` | 后台上传头像/图标的单文件上限（MB） |
@@ -569,6 +591,24 @@ https://你的域名/api/auth/dingtalk/callback
 - 配置写入为原子写（临时文件 + rename），损坏时自动备份为 `*.corrupt-时间戳` 并按空配置运行
 
 ## 运维注意事项
+
+### 访问日志
+
+每条请求输出一行，格式固定、便于 `grep` / `awk` 切分：
+
+```
+[access] 10.20.30.40 biz:8787 https://ai.corp.com POST /api/chat/stream 200 1240ms
+         └─真实客户端IP  └口:端口  └协议://域名            └方法 └路径         └状态 └耗时
+```
+
+- **域名和协议只作记录，不参与任何判断。** 路由按 PATH、鉴权按会话、限流按 IP，都不看域名。唯一用到域名的地方是钉钉回调地址推导。
+- 因为业务口 8788 两个端口都可能被访问，日志里用 `biz:` / `admin:` / `single:` 标出请求落在哪个端口，排查「后台被业务口访问」这类问题时一眼可见。
+- 健康检查 `/api/ping` 默认不记（`ACCESS_LOG_SKIP_PING=1`），否则每次探活都会刷一行。
+- 整个日志关掉：`ACCESS_LOG=0`。
+
+**关于反代传头**：只需保证 nginx 传 `Host`、`X-Real-IP`、`X-Forwarded-For`、`X-Forwarded-Proto` 四个头。`X-Real-IP` 用于限流分桶 —— 它由 nginx 用 `$remote_addr` 单值覆盖写入，比追加语义的 `X-Forwarded-For` 更可靠（后者客户端自带的前缀会被原样保留）。
+
+### 其他
 
 - **回答混入模型规划叙述（“我需要先检索知识库…”）**：智能体应用的模型会把内部规划直接写进 `output.text`，与真回答同流推送；百炼控制台调试时会折叠这段，API 对接不会，所以「后台看干净、对接显脏」。代理已按 `thoughts` 数量增加的边界（检索/工具执行完成）把边界前的叙述实时转入「深度思考」面板，正文只保留边界后的内容。**残留限制**：最后一步检索完成后，模型仍可能在回答内部夹带叙述（如“检索到了…”“我需要原样输出。”），此段与真回答之间无任何结构信号，代理无法可靠切分——根治需在百炼后台「人设与回复指令」中加约束：`回复中禁止出现任何关于你的思考、检索或工具调用过程的描述（如"我需要""让我先""检索到了""根据规则"等），直接输出面向用户的最终答案。`
 - **应用侧提示词导致的回答质量问题**（如只纠正名称不给答案）：由百炼后台应用编排决定，对接层不介入；同一问题模型可能走“检索”也可能走“仅纠正”，属模型波动，可在指令中明确“涉及下载/链接类问题必须先检索知识库”。

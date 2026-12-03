@@ -47,6 +47,9 @@ MAX_UPLOAD_MB="2"                            # 后台上传图片上限
 MAX_IMAGE_MB="8"                             # 图片代理单张上限
 ADMIN_SESSION_TTL_HOURS="168"                # 后台登录态有效期（小时）
 
+ACCESS_LOG="1"                               # 访问日志开关
+ACCESS_LOG_SKIP_PING="1"                     # 健康检查不记日志（避免刷屏）
+
 TRUST_PROXY="127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 
 NPM_REGISTRY="https://registry.npmmirror.com"
@@ -194,6 +197,9 @@ MAX_BODY_MB=$MAX_BODY_MB
 MAX_UPLOAD_MB=$MAX_UPLOAD_MB
 MAX_IMAGE_MB=$MAX_IMAGE_MB
 ADMIN_SESSION_TTL_HOURS=$ADMIN_SESSION_TTL_HOURS
+
+ACCESS_LOG=$ACCESS_LOG
+ACCESS_LOG_SKIP_PING=$ACCESS_LOG_SKIP_PING
 
 NPM_REGISTRY=$NPM_REGISTRY
 NODE_IMAGE=$NODE_IMAGE

@@ -36,6 +36,9 @@ services:
       MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-2}
       MAX_IMAGE_MB: ${MAX_IMAGE_MB:-8}
       ADMIN_SESSION_TTL_HOURS: ${ADMIN_SESSION_TTL_HOURS:-168}
+      # 访问日志：纯记录，域名仅作展示不参与判断
+      ACCESS_LOG: ${ACCESS_LOG:-1}
+      ACCESS_LOG_SKIP_PING: ${ACCESS_LOG_SKIP_PING:-1}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       # 免鉴权开关：1=后台不鉴权，进后台自行配置。仅限管理口只在内网可达时使用
       ADMIN_NO_AUTH: ${ADMIN_NO_AUTH:-0}

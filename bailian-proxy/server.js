@@ -232,11 +232,18 @@ function destroySession(req) {
   }
 }
 // 会话 Cookie：HttpOnly 防 XSS 读取，SameSite=Lax 防跨站携带，HTTPS 场景补 Secure 防明文回传
-// 是否 HTTPS 按反代头判断。本服务是纯后端，域名由前面的 nginx 决定，自己不需要知道域名。
-// 反代没传 X-Forwarded-Proto 时可用 PUBLIC_ORIGIN 兜底（选填，不填也能正常跑）。
+//
+// 判断是否 HTTPS 的三个来源，按可靠性排序：
+//  1. X-Forwarded-Proto —— nginx 显式告知，最准确（推荐在反代加上这一行）
+//  2. X-Forwarded-Ssl / X-Url-Scheme —— 部分反代用这两个，兼容一下
+//  3. PUBLIC_ORIGIN 以 https:// 开头 —— 选填兜底
+// 都没有时按 HTTP 处理：此时不会给 Cookie 加 Secure，浏览器照常收下，
+// 只是在 HTTPS 页面上少了一层「禁止明文回传」的保护，不会导致功能不可用。
 function isHttps(req) {
   const xfp = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
   if (xfp) return xfp === 'https';
+  const alias = String(req.headers['x-forwarded-ssl'] || req.headers['x-url-scheme'] || '').trim().toLowerCase();
+  if (alias) return alias === 'on' || alias === 'https';
   return String(process.env.PUBLIC_ORIGIN || '').toLowerCase().startsWith('https://');
 }
 function sessionCookieFlags(req) {
@@ -668,19 +675,35 @@ function isTrustedProxy(ip) {
   );
 }
 
-// 取真实客户端 IP：来源可信时，取 XFF 链中最右侧「非可信」地址（最接近真实客户端）
+// 取真实客户端 IP。只有 TCP 来源是可信反代（TRUST_PROXY）时才采信转发头。
+//
+// 优先级：X-Real-IP（权威） → X-Forwarded-For 最右侧非可信 → TCP 来源
+//
+// 【为什么 X-Real-IP 无条件采信，不再判断它是否落在 TRUST_PROXY 网段】
+// X-Real-IP 由 nginx 用 $remote_addr 单值覆盖写入，本身就是最终答案，客户端无法伪造。
+// 而 TRUST_PROXY 默认包含 RFC1918 全段 —— 如果内网用户的 IP 也是 10.x，
+// 再去判断「这个 IP 可不可信」会把所有真实用户都跳过，最后全员退化成 nginx 的 IP，
+// 导致限流桶合一、一个人刷满全员 429。所以这里不套用可信网段判断。
+//
+// X-Forwarded-For 则必须用「最右侧非可信」算法：它是追加语义，客户端自带的伪造前缀
+// 会被 proxy_add_x_forwarded_for 原样保留在最左边，从右往左取才安全。
 function clientIp(req) {
   const remote = normalizeIp(req.socket && req.socket.remoteAddress);
   if (!isTrustedProxy(remote)) return remote || 'unknown';
+
+  // 1) X-Real-IP：nginx 单值覆盖，最可靠
+  const realIp = normalizeIp(req.headers['x-real-ip']);
+  if (realIp && ipToLong(realIp) !== null) return realIp;
+
+  // 2) XFF：从右往左，取第一个不在可信网段的地址
   const xff = String(req.headers['x-forwarded-for'] || '')
     .split(',')
     .map((item) => normalizeIp(item))
-    .filter(Boolean);
+    .filter((item) => item && ipToLong(item) !== null);
   for (let i = xff.length - 1; i >= 0; i--) {
     if (!isTrustedProxy(xff[i])) return xff[i];
   }
-  const realIp = normalizeIp(req.headers['x-real-ip']);
-  if (realIp && !isTrustedProxy(realIp)) return realIp;
+  if (xff.length) return xff[0]; // 全部落在可信网段时，取最左侧（原始客户端）
   return remote || 'unknown';
 }
 
@@ -815,7 +838,31 @@ function isAdminPath(pathname, method) {
     || (pathname === '/api/sidebar' && method !== 'GET');
 }
 
+// 访问日志：纯记录，不做任何判断。域名/协议只作为日志字段展示，
+// 不参与路由、鉴权、限流等任何逻辑判断（限流用 IP，见 clientIp）。
+// ACCESS_LOG=0 可关闭；健康检查（/api/ping）默认不记，避免把日志刷满。
+const ACCESS_LOG = !/^(0|false|no|off)$/i.test(String(process.env.ACCESS_LOG || ''));
+const ACCESS_LOG_SKIP_PING = !/^(0|false|no|off)$/i.test(String(process.env.ACCESS_LOG_SKIP_PING || '1'));
+
+function logAccess(req, res, startedAt) {
+  if (!ACCESS_LOG) return;
+  const reqPath = String(req.url || '').split('?')[0];
+  if (ACCESS_LOG_SKIP_PING && reqPath === '/api/ping') return;
+  const ms = Date.now() - startedAt;
+  const port = req.socket.localPort;
+  const plan = ADMIN_ENABLED ? (port === ADMIN_PORT ? 'admin' : 'biz') : 'single';
+  // 域名与协议仅用于展示，不参与判断
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '-').split(',')[0].trim() || '-';
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || '-';
+  const ip = clientIp(req);
+  console.log('[access] ' + ip + ' ' + plan + ':' + port + ' ' + proto + '://' + host
+    + ' ' + req.method + ' ' + reqPath + ' ' + res.statusCode + ' ' + ms + 'ms');
+}
+
 async function handleRequest(req, res) {
+  const startedAt = Date.now();
+  res.on('finish', () => logAccess(req, res, startedAt));
+
   const reqPath = req.url.split('?')[0];
   const onAdminPort = ADMIN_ENABLED && req.socket.localPort === ADMIN_PORT;
   if (ADMIN_ENABLED && !onAdminPort && isAdminPath(reqPath, req.method)) {
@@ -882,14 +929,29 @@ async function handleRequest(req, res) {
     loginStates.set(state, { redirect: redirect, expires: Date.now() + ADMIN_LOGIN_STATE_TTL_SEC * 1000 });
     setTimeout(() => loginStates.delete(state), ADMIN_LOGIN_STATE_TTL_SEC * 1000);
     // 回调地址按请求来源推导（反代场景读 X-Forwarded-*），必须与钉钉开放平台「授权回调地址」完全一致。
-    // 域名归前面的 nginx 管，本服务不存域名：nginx 传 Host / X-Forwarded-Host 即可推导出来。
-    // PUBLIC_ORIGIN 是选填兜底，只在反代没透传 Host 的异常情况下用。
-    const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim();
+    // 域名归前面的 nginx 管，本服务不存域名：nginx 传 Host 即可推导出来。
+    // PUBLIC_ORIGIN 是选填兜底，只在推导不出协议/域名时用。
+    //
+    // 协议推导顺序：X-Forwarded-Proto → 同义头 → 端口自证（Host 带 :443 说明是 HTTPS 入口）
+    //   → PUBLIC_ORIGIN → 兜底 http
+    // 注意 Host 由 nginx 的 $host 写入，语义是「客户端访问时用的域名」，不含端口；
+    // 若 nginx 用了 $http_host，则会带上 :443，可据此反推协议。
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+    const aliasProto = String(req.headers['x-forwarded-ssl'] || req.headers['x-url-scheme'] || '').trim().toLowerCase();
     const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-    const derived = host ? proto + '://' + host : '';
+    let scheme = proto;
+    if (!scheme && aliasProto) scheme = (aliasProto === 'on' || aliasProto === 'https') ? 'https' : 'http';
+    if (!scheme && /:443$/.test(host)) scheme = 'https';
+    if (!scheme) scheme = String(process.env.PUBLIC_ORIGIN || '').toLowerCase().startsWith('https://') ? 'https' : 'http';
+    const derived = host ? scheme + '://' + host.replace(/:443$/, '') : '';
     const origin = String(process.env.PUBLIC_ORIGIN || derived || ('http://localhost:' + PORT)).replace(/\/+$/, '');
     if (!derived && !process.env.PUBLIC_ORIGIN) {
-      console.warn('[auth] 推导不出回调域名：反代未传 Host / X-Forwarded-Host。');
+      console.warn('[auth] 推导不出回调域名：反代未传 Host。请检查 nginx 的 proxy_set_header Host $host;');
+    } else if (!proto && !aliasProto && scheme === 'http' && !process.env.PUBLIC_ORIGIN) {
+      // 只提示不阻断：万一 nginx 真的是 HTTP 入口，这个回调地址就是对的
+      console.warn('[auth] 未收到 X-Forwarded-Proto，回调地址按 http 推导为 ' + origin);
+      console.warn('[auth] 若 nginx 是 HTTPS 入口，请补一行：proxy_set_header X-Forwarded-Proto $scheme;');
+      console.warn('[auth] 否则钉钉会报 redirect_uri 不匹配。也可设 PUBLIC_ORIGIN 兜底。');
     }
     const callbackUrl = origin + '/api/auth/dingtalk/callback';
     send(res, 200, { success: true, url: dingtalk.getQrConnectUrl(callbackUrl, state, dingtalkCfg(cfg).appKey) });
