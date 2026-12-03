@@ -8,6 +8,7 @@
 #   sudo ./deploy.sh --config-only  只重建容器，不构建镜像（改 .env 后用）
 #   sudo ./deploy.sh --upgrade      拉最新代码 + 重建镜像 + 重启
 #   sudo ./deploy.sh --reset        删容器和镜像后全量重建（data/ 保留）
+#   sudo ./deploy.sh --init-conf    把顶部参数导出成同目录 deploy.conf（之后随便换脚本）
 #   sudo ./deploy.sh --help         看这段说明
 #
 set -euo pipefail
@@ -64,15 +65,40 @@ NODE_IMAGE="docker.m.daocloud.io/library/node:22-alpine"
 # ============================================================================
 #                         ↑↑↑ 以上是全部可调项 ↑↑↑
 # ============================================================================
+# 上面是「默认值」。如果脚本同目录下存在 deploy.conf，会用它的内容覆盖上面的值。
+# 这样替换脚本（手工覆盖 / 仓库更新 / 重新下载）都不会丢你的参数 ——
+# 参数只活在 deploy.conf 里，和脚本彻底分开。
+# 第一次跑时加 --init-conf 就能把当前参数导出一份 deploy.conf。
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_SELF="$SCRIPT_DIR/$(basename "$0")"
+CONF_FILE="$SCRIPT_DIR/deploy.conf"
+if [ -f "$CONF_FILE" ]; then
+  # deploy.conf 是被 source 执行的（不是解析），所以先挡一层：
+  # 只允许「# 注释 / 空行 / KEY=VALUE」，且赋值右侧不许出现 $( 或反引号。
+  # 这样即使有人往里粘了别的东西，也不会在 root 下被当命令跑掉。
+  _cbad="$(grep -nvE '^[[:space:]]*(#|$|[A-Za-z_][A-Za-z0-9_]*=)' "$CONF_FILE" 2>/dev/null | head -3 || true)"
+  _ccmd="$(grep -nE '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*=.*(\$\(|`)' "$CONF_FILE" 2>/dev/null | head -3 || true)"
+  if [ -n "$_cbad" ] || [ -n "$_ccmd" ]; then
+    printf '\033[31m[失败]\033[0m %s 里有不像参数的内容，为免误执行命令已中止：\n' "$CONF_FILE" >&2
+    [ -n "$_cbad" ] && printf '%s\n' "$_cbad" | sed 's/^/    /' >&2
+    [ -n "$_ccmd" ] && printf '%s\n' "$_ccmd" | sed 's/^/    /' >&2
+    printf '    该文件只应含 KEY="VALUE" 赋值行与 # 注释。\n' >&2
+    exit 1
+  fi
+  # shellcheck disable=SC1090
+  . "$CONF_FILE"
+fi
 
 MODE="deploy"
+INIT_CONF=0
 for arg in "$@"; do
   case "$arg" in
     --upgrade)     MODE="upgrade" ;;
     --config-only) MODE="config" ;;
     --reset)       MODE="reset" ;;
-    -h|--help)     sed -n '3,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) printf '未知参数: %s\n可用: --upgrade / --config-only / --reset / --help\n' "$arg" >&2; exit 2 ;;
+    --init-conf)   INIT_CONF=1 ;;
+    -h|--help)     sed -n '3,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) printf '未知参数: %s\n可用: --upgrade / --config-only / --reset / --init-conf / --help\n' "$arg" >&2; exit 2 ;;
   esac
 done
 
@@ -81,6 +107,41 @@ info() { printf '%s[信息]%s %s\n' "$C_INFO" "$C_END" "$*"; }
 ok()   { printf '%s[完成]%s %s\n' "$C_OK" "$C_END" "$*"; }
 warn() { printf '%s[注意]%s %s\n' "$C_WARN" "$C_END" "$*"; }
 die()  { printf '%s[失败]%s %s\n' "$C_ERR" "$C_END" "$*" >&2; exit 1; }
+
+# ---------- 参数导出：--init-conf ----------
+# 把本脚本顶部的参数区原样导出成 deploy.conf，放在脚本同目录。
+# 之后脚本读参数只认 deploy.conf，于是「换脚本」和「保参数」彻底解耦：
+# 仓库更新、手工覆盖、重新下载新版 deploy.sh，你的参数都不受影响。
+# 这一段要放在任何 docker 检查之前 —— 导出参数不需要 docker。
+if [ "$INIT_CONF" = "1" ]; then
+  if [ -f "$CONF_FILE" ]; then
+    info "$CONF_FILE 已存在，参数已经在独立文件里了，无需再导出。"
+    info "想重置成本脚本的默认值：先备份再删掉它，然后重跑 --init-conf。"
+    exit 0
+  fi
+  awk '/^#.*↓↓↓ 在这里改你的参数/{flag=1; next} /^#.*↑↑↑ 以上是全部可调项/{flag=0} flag' \
+      "$SCRIPT_SELF" > "$CONF_FILE.tmp" 2>/dev/null || true
+  if [ ! -s "$CONF_FILE.tmp" ]; then
+    rm -f "$CONF_FILE.tmp"
+    die "没能从 $SCRIPT_SELF 里提取参数区（脚本结构可能被别人改过），请手动新建 deploy.conf"
+  fi
+  {
+    echo "# deploy.sh 的参数文件 —— 与脚本分离，换脚本不丢参数。"
+    echo "# 由 '$SCRIPT_SELF --init-conf' 生成于 $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "#"
+    echo "# 用法：本文件放在 deploy.sh 同目录即自动生效，优先级高于脚本顶部默认值。"
+    echo "#       改完直接重跑脚本（--config-only 即可让 .env 与容器跟上新值）。"
+    echo "# 注意：只写 KEY=\"VALUE\" 形式的赋值行；这是被 source 执行的，别写命令。"
+    echo "#"
+    cat "$CONF_FILE.tmp"
+  } > "$CONF_FILE"
+  rm -f "$CONF_FILE.tmp"
+  chmod 600 "$CONF_FILE"
+  ok "参数已导出 → ${CONF_FILE}（权限 600）"
+  echo "  以后 $CONF_FILE 就是你的参数唯一来源，脚本随便换。"
+  echo "  想让新值进到 .env 并重启容器：sudo ./deploy.sh --config-only"
+  exit 0
+fi
 
 # 权限包装：root 直接跑，普通用户走 sudo
 if [ "$(id -u)" -eq 0 ]; then
@@ -142,13 +203,12 @@ fetch_code() {
 # 代码是否真的发生了变化：决定后面要不要重建镜像
 CODE_UPDATED=0
 
-# 更新代码会连 deploy.sh 一起覆盖成仓库版本，你在顶部填的参数就丢了。
-# 这里先把「当前正在跑的这一份」留一份，更新完再把顶部参数区提出来还原。
-# 注意：这一段必须在任何 fetch_code / git reset 之前执行。
+# 更新代码会把 $INSTALL_DIR/deploy.sh 一起覆盖成仓库版本。
+# 如果参数还在脚本顶部（没有 deploy.conf），这里先把参数区留一份，更新完再还原。
+# 已经有 deploy.conf 的，参数不在脚本里，这一段就不需要了 —— 直接跳过。
 PARAMS_BEGIN='# ============================================================================'
-SCRIPT_SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 SAVED_PARAMS=""
-if [ -f "$SCRIPT_SELF" ]; then
+if [ ! -f "$CONF_FILE" ] && [ -f "$SCRIPT_SELF" ]; then
   SAVED_PARAMS="$(mktemp)"
   # 取「↓↓↓ 在这里改你的参数 ↓↓↓」到「↑↑↑ 以上是全部可调项 ↑↑↑」之间的内容
   awk '/^#.*↓↓↓ 在这里改你的参数/{flag=1; next} /^#.*↑↑↑ 以上是全部可调项/{flag=0} flag' "$SCRIPT_SELF" > "$SAVED_PARAMS" 2>/dev/null || true
@@ -156,6 +216,8 @@ fi
 # 退出时清掉临时文件
 trap '[ -n "${SAVED_PARAMS:-}" ] && rm -f "$SAVED_PARAMS"' EXIT
 restore_params() {
+  # 参数已经在 deploy.conf 里，脚本里那份不重要，不用还原
+  [ -f "$CONF_FILE" ] && return 0
   # 把用户填的参数区还原到新拉下来的 deploy.sh 里
   [ -s "${SAVED_PARAMS:-}" ] || return 0
   local target="$INSTALL_DIR/deploy.sh"
@@ -306,7 +368,7 @@ else
 fi
 # 容器内是 uid 1000 的 node 用户，属主不对会 EACCES
 run chown -R 1000:1000 "$INSTALL_DIR/data" || warn "chown 失败，若启动报 EACCES 请手动 chown -R 1000:1000 data"
-[ "$NEED_CFG" = "1" ] && warn "已生成 data/config.json 模板，需填真实 apiKey（见文末）"
+[ "$NEED_CFG" = "1" ] && info "已生成 data/config.json 初始模板（apiKey 留空，稍后到后台上填）"
 
 # ---------- 4. 构建与启动 ----------
 # RESET 或「代码刚被更新过」都必须重建镜像，否则改了 server.js 也不会生效。
@@ -395,8 +457,12 @@ if [ -n "$DINGTALK_APP_KEY" ] && [ -z "$PUBLIC_SCHEME" ]; then
   warn "已配置钉钉登录，但 PUBLIC_SCHEME 为空。"
   echo "    若 nginx 是 HTTPS 入口且未传 X-Forwarded-Proto（标准模板通常如此），"
   echo "    回调地址会被推导成 http://，钉钉报 redirect_uri 不匹配。"
-  echo "    修法：本脚本顶部 PUBLIC_SCHEME=\"https\"，或 .env 里加 PUBLIC_SCHEME=https，"
-  echo "          然后 sudo ./deploy.sh --config-only"
+  if [ -f "$CONF_FILE" ]; then
+    echo "    修法：$CONF_FILE 里设 PUBLIC_SCHEME=\"https\"，然后 sudo ./deploy.sh --config-only"
+  else
+    echo "    修法：本脚本顶部 PUBLIC_SCHEME=\"https\"，或 .env 里加 PUBLIC_SCHEME=https，"
+    echo "          然后 sudo ./deploy.sh --config-only"
+  fi
 fi
 
 # ---------- 7. 验证隔离 ----------
@@ -423,14 +489,21 @@ echo "  部署目录 : $INSTALL_DIR"
 echo "  业务口   : http://127.0.0.1:${APP_PORT}"
 echo "  管理口   : http://127.0.0.1:${ADMIN_PORT}/admin"
 echo
-if grep -q "你的百炼APIKey" "$INSTALL_DIR/data/config.json" 2>/dev/null; then
-  warn "apiKey 还是占位符，下一步必做："
-  echo "    sudo vi $INSTALL_DIR/data/config.json     # 填 apiKey，appId 与 model 二选一"
-  echo "    cd $INSTALL_DIR && sudo docker compose restart app"
+# Key 在后台填，不在文件里填。这里只提示「还没配」，不教人改 JSON。
+if grep -Eq '"apiKey"[[:space:]]*:[[:space:]]*(""|"sk-你的)' "$INSTALL_DIR/data/config.json" 2>/dev/null; then
+  warn "大模型的 API Key 还没配，下一步必做："
+  echo "    浏览器打开 http://<管理口地址>:${ADMIN_PORT}/admin →「模型设置」填 Key 与 appId/model"
+  echo "    保存后立即生效，不用重启容器。"
   echo
 fi
-echo "  改参数：编辑 $INSTALL_DIR/.env 后 cd $INSTALL_DIR && sudo docker compose up -d"
-echo "          或改本脚本顶部变量后重跑 sudo ./deploy.sh --config-only"
+if [ -f "$CONF_FILE" ]; then
+  echo "  改参数：编辑 $CONF_FILE 后 sudo ./deploy.sh --config-only"
+else
+  echo "  改参数：编辑 $INSTALL_DIR/.env 后 cd $INSTALL_DIR && sudo docker compose up -d"
+  echo "          或改本脚本顶部变量后重跑 sudo ./deploy.sh --config-only"
+  echo "  建议：先 sudo ./deploy.sh --init-conf 把参数抽成 deploy.conf，"
+  echo "        之后换新版脚本不会丢参数。"
+fi
 echo
 echo "  常用："
 echo "    sudo docker compose -f $INSTALL_DIR/docker-compose.yml ps"

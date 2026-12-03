@@ -4,6 +4,11 @@ bailian-proxy/sessions.json
 .env
 /data/
 
+# 部署脚本的参数文件（deploy.sh --init-conf 生成，含令牌与钉钉密钥）
+deploy.conf
+deploy.sh.prev
+deploy.sh.new
+
 # 运行时上传的图片（机器人头像/悬浮按钮图）
 bailian-proxy/uploads/
 

@@ -30,6 +30,7 @@ pnpm start          # 启动代理，默认端口 8787（PORT 环境变量可覆
 | --- | --- |
 | 第一次部署到服务器 | [部署](#部署) → 路线 A（脚本）或路线 B（手工） |
 | 部署完了，要填 Key、开后台 | [上线后配置](#上线后配置都在后台做) —— **Key 在后台填，不用改文件** |
+| 脚本要更新，怕参数丢了 | [路线 A](#路线-a脚本部署推荐5-分钟) 里的 `deploy.conf` 说明 |
 | 要配 nginx / HTTPS | [配 nginx（双入口）](#配-nginx双入口) |
 | 要配钉钉扫码登录 | [配钉钉登录](#3-配钉钉登录可选) |
 | 升级、备份、出问题了 | [日常运维](#日常运维) |
@@ -65,16 +66,31 @@ pnpm start          # 启动代理，默认端口 8787（PORT 环境变量可覆
 
 ### 路线 A：脚本部署（推荐，5 分钟）
 
-仓库根目录的 `deploy.sh` 把下面「路线 B」的十几条命令都包好了。
+仓库根目录的 `deploy.sh` 把下面「路线 B」的十几条命令都包好了。脚本可以放在**任何目录**运行，它不属于代码仓库的一部分，更新代码也不会动它（除非你自己把它放在部署目录里）。
 
 ```bash
+mkdir -p ~/zto-tools && cd ~/zto-tools
 curl -fsSL https://raw.githubusercontent.com/liyong11/zhongtong-lenglian-ai-assistant/main/deploy.sh -o deploy.sh
 chmod +x deploy.sh
-vi deploy.sh      # 只改顶部参数区，见下表
 sudo ./deploy.sh
 ```
 
-**需要改的只有这几个变量**（脚本顶部有注释，`#` 后面就是说明）：
+**参数放哪？** 两个选择，推荐第二种：
+
+| 做法 | 说明 |
+| --- | --- |
+| 改脚本顶部 | 最简单，但**脚本一换参数就丢**（手工覆盖、重新下载都会丢） |
+| **导出到 `deploy.conf`** | 跑一次 `sudo ./deploy.sh --init-conf`，把参数抽到同目录的 `deploy.conf`。之后脚本随便换，参数不受影响 |
+
+```bash
+sudo ./deploy.sh --init-conf    # 生成 deploy.conf（600 权限，与脚本同目录）
+vi deploy.conf                  # 以后只改这个文件
+sudo ./deploy.sh --config-only  # 让改动进 .env 并重启容器
+```
+
+`deploy.conf` 的规则：只能写 `KEY="VALUE"` 赋值行和 `#` 注释；文件里出现裸命令行或 `$(...)`/反引号会被脚本拦下（它是被 `source` 执行的，这层校验防误执行）。
+
+**需要改的只有这几个变量**（`deploy.conf` 或脚本顶部，`#` 后面就是说明）：
 
 | 变量 | 改成什么 | 说明 |
 | --- | --- | --- |
@@ -93,9 +109,10 @@ sudo ./deploy.sh
 | 命令 | 用途 |
 | --- | --- |
 | `sudo ./deploy.sh` | 首次部署；已部署则更新代码 + 重建 |
-| `sudo ./deploy.sh --config-only` | **改完 `.env` 用这个**，只重建容器 |
+| `sudo ./deploy.sh --config-only` | **改完参数用这个**，只重建容器，不构建镜像 |
 | `sudo ./deploy.sh --upgrade` | 拉最新代码 + 重建镜像 + 重启 |
-| `sudo ./deploy.sh --reset` | 删容器和镜像后全量重建（`data/` 保留） |
+| `sudo ./deploy.sh --reset` | 删容器和镜像后全量重建（自动备份 `data/` + `.env`） |
+| `sudo ./deploy.sh --init-conf` | 把当前参数导出成 `deploy.conf`（一次性） |
 
 > **改 `.env` 一律用 `--config-only` 或 `docker compose up -d`。** `docker compose restart` 不重读 `.env`，这是最常见的"我明明改了却不生效"。
 
@@ -108,7 +125,7 @@ sudo ./deploy.sh
 **前提**：Linux 服务器（Ubuntu 22.04+，2 核 4G 起）；安全组放行 `22`/`80`/`443`，**`8787` 和 `8788` 都不要对公网放行**。
 
 ```bash
-export APP_DIR=/opt/ai-assistant
+export APP_DIR=/opt/zto-ai-assistant
 export DOMAIN=ai.example.com           # 业务域名（nginx 上用，本服务不需要）
 export ADMIN_DOMAIN=admin.example.com  # 管理域名，仅外网访问后台时需要
 ```
@@ -346,7 +363,9 @@ curl -s http://127.0.0.1:8787/api/ping
 
 > **Key 存在 `data/config.json`，只在服务端，不下发前端。** 后台输入框是密码框，显示「已配置，留空保持不变」时留空保存即可，不会覆盖已有 Key。
 >
-> **不用手工编辑 `config.json`。** 但要注意：`deploy.sh` 首次部署会从模板复制一份，里面的 `sk-你的百炼APIKey` 是**占位符**。系统会把它识别为"未配置"（启动日志显示 `Key 状态: 是占位符`），必须去后台换成真实 Key。直接拿占位符去调接口会 401。
+> **不用手工编辑 `config.json`。** 首次部署时它是个空模板（`apiKey` 为空），`/api/ping` 的 `configured` 为 `false`、启动日志显示「未配置」，这都是正常初始状态，不是故障。去后台填完就变 `true`。
+>
+> 老版本模板里 `apiKey` 是 `sk-你的百炼APIKey` 这种占位符，系统同样会识别为「未配置」（日志显示 `Key 状态: 是占位符`）—— 直接拿占位符去调接口会 401，别把它当已配置。
 
 ### 2. 勾管理员
 
@@ -407,8 +426,16 @@ HTTPS 页面只能嵌 HTTPS 地址，所以本服务必须走 HTTPS 反代。
 
 ### 更新与回滚
 
+用脚本的话就一条命令，它会自己备份 `--reset`、更新代码、判断要不要重建镜像：
+
 ```bash
-cd /opt/ai-assistant
+sudo ./deploy.sh          # 有更新就重建；代码没变就只重启容器
+```
+
+手工更新：
+
+```bash
+cd /opt/zto-ai-assistant
 
 # 先备份（data 和 .env 都含密钥）
 tar czf "backup-$(date +%F-%H%M).tgz" data .env
@@ -445,12 +472,14 @@ ss -lntp | grep 8788                                                            
 | 后台里的配置（Key / 形象 / 值班表 / 人员） | 不用重启 | 直接写 `data/`，进程每次读文件 |
 | `NODE_IMAGE` / `NPM_REGISTRY`（换镜像源） | `docker compose build --no-cache && docker compose up -d` | 是 build arg，命中缓存不生效 |
 
+用脚本的话，改完 `deploy.conf` 就跑 `sudo ./deploy.sh --config-only` —— 它会把参数重写成 `.env` 再 `up -d --force-recreate`，等价于上面第一行。
+
 ### 备份、恢复、迁移
 
 备份（含 API Key，注意保管）：
 
 ```bash
-cd /opt/ai-assistant
+cd /opt/zto-ai-assistant
 tar czf "backup-$(date +%F-%H%M).tgz" data .env
 ```
 
@@ -607,6 +636,8 @@ docs/              EMBEDDING.md 嵌入说明、prototype/ 早期静态原型（�
 dist/              构建产物（git 忽略）
 Dockerfile         多阶段构建：Vite 打包 + Node 运行
 docker-compose.yml 单容器 app，对外 8787
+deploy.sh          一键部署脚本（可放在任意目录，不属于运行时代码）
+deploy.conf        可选的参数文件，与 deploy.sh 同目录时优先生效（--init-conf 生成）
 .env.example       端口、监听地址、管理令牌、镜像源模板
 data/              运行时数据（git 忽略，容器挂到 /data）
 ```
