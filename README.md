@@ -132,6 +132,11 @@ ADMIN_BIND=127.0.0.1               # 只绑宿主回环，公网不可达；内�
 # 需要域名的地方（如钉钉回调）会按 nginx 传的 Host / X-Forwarded-Host 自动推导
 PUBLIC_ORIGIN=
 
+# 外部访问协议：入口是 https 就填 https（只填协议，不填域名）。
+# nginx 标准模板只传 Host/X-Real-IP/X-Forwarded-For，不带协议信息，
+# 不填这一行钉钉回调会按 http 推导，报 redirect_uri 不匹配
+PUBLIC_SCHEME=https
+
 # 免鉴权：1 = 打开 /admin 直接进，进后台自行配置（仅限管理口只在内网可达时使用）
 ADMIN_NO_AUTH=1
 
@@ -145,7 +150,8 @@ DINGTALK_CORP_ID=dingxxxx
 
 - `ADMIN_PORT` 设了就启用双端口：业务口不再响应 `/admin`、`/api/admin/*`、`/api/auth/*`。
 - `ADMIN_BIND` 是**宿主机侧**绑定地址，`127.0.0.1` 表示只有本机反代能进。容器内监听地址固定 `0.0.0.0`（compose 里的 `ADMIN_LISTEN`），不用改。
-- `PUBLIC_ORIGIN` **选填，一般不用填**。本服务是纯后端，域名归前面的 nginx 管：钉钉回调地址按请求头 `Host` / `X-Forwarded-Host` + `X-Forwarded-Proto` 动态推导。只有反代不透传 `Host` 这类异常情况才需要手动固定，如 `https://ai.example.com`。
+- `PUBLIC_ORIGIN` **选填，一般不用填**。本服务是纯后端，域名归前面的 nginx 管：钉钉回调地址按请求头 `Host` / `X-Forwarded-Host` 动态推导。只有反代不透传 `Host` 这类异常情况才需要手动固定，如 `https://ai.example.com`。
+- `PUBLIC_SCHEME` **入口是 HTTPS 时填 `https`**。只填协议、不填域名。用途仅两处：拼钉钉回调的绝对地址、决定会话 Cookie 是否加 `Secure`。nginx 用标准模板（不传 `X-Forwarded-Proto`）时，这一行就是协议的唯一来源，不填会导致钉钉报 `redirect_uri` 不匹配。入口是纯 HTTP 时留空即可。
 - `ADMIN_NO_AUTH=1`：**免鉴权模式**，打开 `/admin` 直接进，进后台自行配置。仅在管理口只在内网可达（绑回环 + 内网 nginx + 内网域名）时使用；默认 `0` 关闭。
 - `ADMIN_TOKEN` 只在钉钉配好之前过渡用。**钉钉生效后留空即可**。
 - 若 `ADMIN_NO_AUTH=0`（默认）且钉钉和 token 都为空又开了管理口，**服务会直接启动失败**，不会裸奔。
@@ -265,20 +271,26 @@ apt install -y nginx certbot python3-certbot-nginx
 
 **两个 server 块：公网只进业务口，管理口只对内网开放。** 新建 `/etc/nginx/sites-available/ai-assistant.conf`：
 
-> **必须转发的四个头**（每个 `location` 都要有）：
+> **必须转发的三个头**（每个 `location` 都要有）：
 >
 > ```nginx
 > proxy_set_header Host              $host;                        # 域名，钉钉回调要用
 > proxy_set_header X-Real-IP         $remote_addr;                 # 真实客户端 IP，限流分桶要用
 > proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;   # 链路回溯
-> proxy_set_header X-Forwarded-Proto $scheme;                      # 协议，判断是否加 Cookie Secure
 > ```
 >
-> **`X-Forwarded-Proto` 容易漏，但漏了会踩两个坑**：
-> 1. Cookie 少一层 `Secure` 保护（功能正常，只是安全性打折）；
-> 2. **钉钉回调地址会被推导成 `http://`，扫码直接报 `redirect_uri` 不匹配**。
+> **这三个头就够了，不需要 `X-Forwarded-Proto`。** 但协议这件事绕不开：后端必须知道浏览器地址栏是 `http` 还是 `https`，因为钉钉回调要拼一个绝对地址。
+> `$host` 不带端口，三个头里没有任何协议线索，所以入口是 HTTPS 时，**在 `.env` 里加一行即可**：
 >
-> 不想加这个头时有两个替代方案：用 `$http_host` 代替 `$host`（Host 会带 `:443`，程序能反推协议），或直接设 `PUBLIC_ORIGIN=https://你的域名`。
+> ```bash
+> PUBLIC_SCHEME=https        # 只填协议，不用填域名
+> ```
+>
+> 不加会怎样：回调地址按 `http://` 推导，钉钉扫码报 `redirect_uri` 不匹配；Cookie 也少一层 `Secure`。启动时会打印警告，不会静默。
+>
+> 服务端的协议识别顺序（前一个命中就停止）：`PUBLIC_SCHEME` → `X-Forwarded-Proto` → `X-Forwarded-Ssl` / `X-Url-Scheme` → `Host` 带 `:443` → `PUBLIC_ORIGIN` 是 https → 直连 TLS → 兜底 `http`。
+>
+> 哪天你们的 nginx 模板加上了 `X-Forwarded-Proto`，`PUBLIC_SCHEME` 就可以撤掉，代码会自动优先用请求头。
 >
 > `X-Forwarded-Host` 不是必需的（有 `Host` 就够），但一起带上无害，可作兼容。
 
@@ -302,7 +314,7 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-Host $host;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        # proxy_set_header X-Forwarded-Proto $scheme;   # 选配：不加也行，用 .env 的 PUBLIC_SCHEME 代替
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header Connection "";
         proxy_buffering off;
@@ -316,7 +328,7 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-Host $host;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        # proxy_set_header X-Forwarded-Proto $scheme;   # 选配：不加也行，用 .env 的 PUBLIC_SCHEME 代替
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_read_timeout 120s;
     }
@@ -343,7 +355,7 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-Host $host;
-        proxy_set_header X-Forwarded-Proto $scheme;
+        # proxy_set_header X-Forwarded-Proto $scheme;   # 选配：不加也行，用 .env 的 PUBLIC_SCHEME 代替
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_read_timeout 120s;
     }
@@ -499,7 +511,7 @@ docker compose up -d
 | app 起不来，日志 `EACCES /data` | `chown -R 1000:1000 data` 后 `docker compose restart app` |
 | `/api/ping` 的 `configured` 为 false | `data/config.json` 没填 `apiKey` 或没填 `appId`/`model`；改完 `docker compose restart app` |
 | 后台没让登录就进去了 | `ADMIN_TOKEN` 为空且钉钉没配置成功；先配钉钉或临时设 token，别把后台裸奔在公网 |
-| 扫码报 redirect_uri 错误 | 回调地址必须是 HTTPS，且与钉钉后台登记的一致。服务端按 `Host` / `X-Forwarded-Host` 推导，nginx 没传这两个头就会推错（日志有 `推导不出回调域名` 警告），此时可显式设 `PUBLIC_ORIGIN` 兜底 |
+| 扫码报 redirect_uri 错误 | 两种可能：① **协议推错**——nginx 是 HTTPS 入口但没传 `X-Forwarded-Proto`，服务端按 `http://` 推导。日志会有 `回调地址按 http 推导` 警告，`.env` 加 `PUBLIC_SCHEME=https` 后 `docker compose up -d` 即可；② **域名推错**——nginx 没传 `Host`（日志有 `推导不出回调域名`），此时设 `PUBLIC_ORIGIN` 兜底 |
 | 钉钉报 `60020` | 钉钉后台「服务器出口 IP」没加宿主机公网 IP |
 | 扫码后没有任何反应 | 检查 `DINGTALK_CORP_ID`、应用权限、应用是否已发布 |
 | 回答不逐字输出 | 反代少了 `proxy_buffering off` 或 `proxy_read_timeout 300s` |
@@ -552,7 +564,7 @@ docker compose up -d           # 再启动
 https://你的域名/api/auth/dingtalk/callback
 ```
 
-回调地址由服务端按请求来源自动推导（读取 `Host` / `X-Forwarded-Host` 与 `X-Forwarded-Proto`），**不需要配域名**。只有反代不透传 `Host` 时才用 `PUBLIC_ORIGIN` 手动固定。本地开发时 localhost 未登记回调，扫码会提示 redirect_uri 错误，属预期；可在钉钉后台临时添加内网穿透地址调试。
+回调地址由服务端按请求来源自动推导（读取 `Host` / `X-Forwarded-Host`，协议由 `PUBLIC_SCHEME` 指定），**不需要配域名**。只有反代不透传 `Host` 时才用 `PUBLIC_ORIGIN` 手动固定。本地开发时 localhost 未登记回调，扫码会提示 redirect_uri 错误，属预期；可在钉钉后台临时添加内网穿透地址调试。
 
 **同时检查应用的服务器出口 IP 白名单**（应用开发 → 安全设置 → 服务器出口IP）：钉钉企业内部应用的 topapi（免登、unionId 换姓名）有 IP 白名单限制，部署服务器的公网出口 IP 必须加入，否则报 `60020 访问ip不在白名单之中`。
 
@@ -566,6 +578,7 @@ https://你的域名/api/auth/dingtalk/callback
 | `ADMIN_TOKEN` | 空 | 过渡用后台令牌；钉钉配好后不需要。钉钉和 token 都为空时后台开放，仅限本机/调试 |
 | `DATA_DIR` | `server.js` 所在目录 | 运行时数据目录（config/sidebar/sessions/uploads）；Docker 固定 `/data` |
 | `PUBLIC_ORIGIN` | 空 | **选填**。纯后端不需要域名，按 nginx 传的 `Host` / `X-Forwarded-Host` 自动推导；仅在反代不透传 `Host` 时手动固定 |
+| `PUBLIC_SCHEME` | 空 | **入口是 HTTPS 时填 `https`**。只填协议不填域名，用于拼钉钉回调绝对地址与决定 Cookie 是否加 `Secure`。nginx 标准模板不传 `X-Forwarded-Proto` 时，这是协议的唯一来源，不填会导致钉钉 `redirect_uri` 不匹配 |
 | `DINGTALK_APP_KEY` / `DINGTALK_APP_SECRET` / `DINGTALK_CORP_ID` | 空 | 钉钉凭据；`config.json` 对应字段非空时以 `config.json` 为准 |
 | `CHAT_RATE_WINDOW` | `60` | 对话限流窗口（秒） |
 | `CHAT_RATE_LIMIT` | `120` | 每窗口每 IP 请求上限，`0` 关闭 |
@@ -606,7 +619,7 @@ https://你的域名/api/auth/dingtalk/callback
 - 健康检查 `/api/ping` 默认不记（`ACCESS_LOG_SKIP_PING=1`），否则每次探活都会刷一行。
 - 整个日志关掉：`ACCESS_LOG=0`。
 
-**关于反代传头**：只需保证 nginx 传 `Host`、`X-Real-IP`、`X-Forwarded-For`、`X-Forwarded-Proto` 四个头。`X-Real-IP` 用于限流分桶 —— 它由 nginx 用 `$remote_addr` 单值覆盖写入，比追加语义的 `X-Forwarded-For` 更可靠（后者客户端自带的前缀会被原样保留）。
+**关于反代传头**：nginx 侧只需传 `Host`、`X-Real-IP`、`X-Forwarded-For` 三个头。`X-Real-IP` 用于限流分桶 —— 它由 nginx 用 `$remote_addr` 单值覆盖写入，比追加语义的 `X-Forwarded-For` 更可靠（后者客户端自带的前缀会被原样保留）。协议不走请求头，由 `.env` 的 `PUBLIC_SCHEME` 指定。
 
 ### 其他
 

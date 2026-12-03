@@ -29,6 +29,13 @@ ADMIN_BIND="127.0.0.1"                       # 管理口绑定地址，保持回
 # 只在「反代不透传 Host 头」这类异常情况下才需要手动固定，例：https://ai.example.com
 PUBLIC_ORIGIN=""                             # 留空即可
 
+# 外部访问协议：http 或 https，只填协议不填域名。
+# 用途仅两处：① 拼钉钉回调绝对地址 ② 决定会话 Cookie 是否加 Secure。
+# nginx 用标准模板（只传 X-Real-IP / Host / X-Forwarded-For，不传 X-Forwarded-Proto）时，
+# 只要浏览器访问的是 https，这里必须填 https，否则钉钉会报 redirect_uri 不匹配。
+# 反过来，若入口是纯 http（内网调试），填 http 或留空都行。
+PUBLIC_SCHEME=""                             # 例：https
+
 ADMIN_NO_AUTH="1"                            # 1 = 打开 /admin 直接进（管理口仅内网时用）
 ADMIN_TOKEN=""                               # 不用钉钉又不想免鉴权时填随机串
 DINGTALK_APP_KEY=""
@@ -178,6 +185,7 @@ ADMIN_PORT=$ADMIN_PORT
 ADMIN_BIND=$ADMIN_BIND
 
 PUBLIC_ORIGIN=$PUBLIC_ORIGIN
+PUBLIC_SCHEME=$PUBLIC_SCHEME
 
 ADMIN_NO_AUTH=$ADMIN_NO_AUTH
 ADMIN_TOKEN=$ADMIN_TOKEN
@@ -282,7 +290,17 @@ dc ps || true
 # ---------- 6. 参数回显 ----------
 echo
 info "生效参数（取自启动日志）"
-dc logs app 2>&1 | grep -E "限流|可信反代|SSE|体积|后台会话|监听|鉴权" | sed 's/^/    /' || true
+dc logs app 2>&1 | grep -E "限流|可信反代|SSE|体积|后台会话|监听|鉴权|对外域名|外部协议" | sed 's/^/    /' || true
+
+# 钉钉登录 + 没配 PUBLIC_SCHEME → 回调地址可能按 http 推导，钉钉会报 redirect_uri 不匹配
+if [ -n "$DINGTALK_APP_KEY" ] && [ -z "$PUBLIC_SCHEME" ]; then
+  echo
+  warn "已配置钉钉登录，但 PUBLIC_SCHEME 为空。"
+  echo "    若 nginx 是 HTTPS 入口且未传 X-Forwarded-Proto（标准模板通常如此），"
+  echo "    回调地址会被推导成 http://，钉钉报 redirect_uri 不匹配。"
+  echo "    修法：本脚本顶部 PUBLIC_SCHEME=\"https\"，或 .env 里加 PUBLIC_SCHEME=https，"
+  echo "          然后 sudo ./deploy.sh --config-only"
+fi
 
 # ---------- 7. 验证隔离 ----------
 echo

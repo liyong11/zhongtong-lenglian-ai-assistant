@@ -22,6 +22,10 @@ services:
       # 对外域名：留空即可（默认）。纯后端服务，域名由前面的 nginx 决定，
       # 需要域名的场景按 Host / X-Forwarded-Host 自动推导
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+      # 外部访问协议：http / https，只填协议不填域名。
+      # 只用于拼钉钉回调绝对地址 和 决定会话 Cookie 是否加 Secure。
+      # nginx 标准模板不传 X-Forwarded-Proto 时，HTTPS 入口必须在这里填 https
+      PUBLIC_SCHEME: ${PUBLIC_SCHEME:-}
       # 业务口限流：窗口秒数 + 每窗口次数，两个都按需调。设 0 表示不限制次数
       CHAT_RATE_WINDOW: ${CHAT_RATE_WINDOW:-60}
       CHAT_RATE_LIMIT: ${CHAT_RATE_LIMIT:-120}

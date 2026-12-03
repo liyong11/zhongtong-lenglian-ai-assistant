@@ -231,23 +231,56 @@ function destroySession(req) {
     saveSessions();
   }
 }
+// ---------- 协议识别 ----------
+// 本服务是纯后端，域名和证书都在前面的 nginx 上。后端唯一需要知道的一件事是：
+// 「客户端浏览器地址栏里是 http 还是 https」——因为钉钉回调必须回一个绝对 URL，
+// 而 Cookie 是否加 Secure 也取决于它。除此之外协议不参与任何路由/鉴权/限流判断。
+//
+// 识别顺序（先看显式配置，再看反代头，最后兜底）：
+//  1) PUBLIC_SCHEME=https|http —— 显式强制。nginx 是标准模板、不加 X-Forwarded-Proto 时用这个，
+//     只填协议，不填域名，改完 `docker compose up -d` 生效。
+//  2) X-Forwarded-Proto —— 反代显式告知（如果哪天模板里加上了，会自动优先于下面的推断）
+//  3) X-Forwarded-Ssl / X-Url-Scheme —— 部分反代用这两个，兼容
+//  4) Host / X-Forwarded-Host 带 :443 端口 —— 反代用的是 $http_host 时的自证
+//  5) PUBLIC_ORIGIN 以 https:// 开头 —— 老配置兼容
+//  6) 连接本身已是 TLS —— 极少数直接挂证书的场景
+//  7) 兜底 http
+function resolveScheme(req) {
+  const forced = String(process.env.PUBLIC_SCHEME || '').trim().toLowerCase();
+  if (forced === 'https' || forced === 'http') return forced;
+
+  const xfp = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (xfp === 'https' || xfp === 'http') return xfp;
+
+  const alias = String(req.headers['x-forwarded-ssl'] || req.headers['x-url-scheme'] || '').trim().toLowerCase();
+  if (alias === 'on' || alias === 'https') return 'https';
+  if (alias === 'off' || alias === 'http') return 'http';
+
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (/:443$/.test(host)) return 'https';
+
+  if (String(process.env.PUBLIC_ORIGIN || '').toLowerCase().startsWith('https://')) return 'https';
+  if (req.socket && req.socket.encrypted) return 'https';
+  return 'http';
+}
+
 // 会话 Cookie：HttpOnly 防 XSS 读取，SameSite=Lax 防跨站携带，HTTPS 场景补 Secure 防明文回传
 //
-// 判断是否 HTTPS 的三个来源，按可靠性排序：
-//  1. X-Forwarded-Proto —— nginx 显式告知，最准确（推荐在反代加上这一行）
-//  2. X-Forwarded-Ssl / X-Url-Scheme —— 部分反代用这两个，兼容一下
-//  3. PUBLIC_ORIGIN 以 https:// 开头 —— 选填兜底
-// 都没有时按 HTTP 处理：此时不会给 Cookie 加 Secure，浏览器照常收下，
-// 只是在 HTTPS 页面上少了一层「禁止明文回传」的保护，不会导致功能不可用。
+// 例外：绕过 nginx 直接访问（没有任何转发头、来源是本机回环）时不给 Secure。
+// 否则在 http://127.0.0.1:8788 上调试后台，浏览器会直接丢弃这个 Cookie，登录态永远存不住。
+function cookieSecure(req) {
+  if (resolveScheme(req) !== 'https') return false;
+  const forwarded = req.headers['x-real-ip'] || req.headers['x-forwarded-for']
+    || req.headers['x-forwarded-host'] || req.headers['x-forwarded-proto'];
+  if (forwarded) return true;
+  const raw = String((req.socket && req.socket.remoteAddress) || '');
+  return !/^(::1|::ffff:127\.|127\.)/.test(raw);
+}
 function isHttps(req) {
-  const xfp = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-  if (xfp) return xfp === 'https';
-  const alias = String(req.headers['x-forwarded-ssl'] || req.headers['x-url-scheme'] || '').trim().toLowerCase();
-  if (alias) return alias === 'on' || alias === 'https';
-  return String(process.env.PUBLIC_ORIGIN || '').toLowerCase().startsWith('https://');
+  return resolveScheme(req) === 'https';
 }
 function sessionCookieFlags(req) {
-  return 'Path=/; HttpOnly; SameSite=Lax' + (isHttps(req) ? '; Secure' : '');
+  return 'Path=/; HttpOnly; SameSite=Lax' + (cookieSecure(req) ? '; Secure' : '');
 }
 function setSessionCookie(req, res, sid) {
   res.setHeader('Set-Cookie', SESSION_COOKIE + '=' + sid + '; ' + sessionCookieFlags(req) + '; Max-Age=' + Math.floor(SESSION_TTL / 1000));
@@ -853,7 +886,7 @@ function logAccess(req, res, startedAt) {
   const plan = ADMIN_ENABLED ? (port === ADMIN_PORT ? 'admin' : 'biz') : 'single';
   // 域名与协议仅用于展示，不参与判断
   const host = String(req.headers['x-forwarded-host'] || req.headers.host || '-').split(',')[0].trim() || '-';
-  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || '-';
+  const proto = resolveScheme(req);
   const ip = clientIp(req);
   console.log('[access] ' + ip + ' ' + plan + ':' + port + ' ' + proto + '://' + host
     + ' ' + req.method + ' ' + reqPath + ' ' + res.statusCode + ' ' + ms + 'ms');
@@ -928,30 +961,25 @@ async function handleRequest(req, res) {
     const state = crypto.randomBytes(16).toString('hex');
     loginStates.set(state, { redirect: redirect, expires: Date.now() + ADMIN_LOGIN_STATE_TTL_SEC * 1000 });
     setTimeout(() => loginStates.delete(state), ADMIN_LOGIN_STATE_TTL_SEC * 1000);
-    // 回调地址按请求来源推导（反代场景读 X-Forwarded-*），必须与钉钉开放平台「授权回调地址」完全一致。
+    // 回调地址按请求来源推导（反代场景读 X-Forwarded-* 与 Host），必须与钉钉开放平台「授权回调地址」完全一致。
     // 域名归前面的 nginx 管，本服务不存域名：nginx 传 Host 即可推导出来。
-    // PUBLIC_ORIGIN 是选填兜底，只在推导不出协议/域名时用。
     //
-    // 协议推导顺序：X-Forwarded-Proto → 同义头 → 端口自证（Host 带 :443 说明是 HTTPS 入口）
-    //   → PUBLIC_ORIGIN → 兜底 http
-    // 注意 Host 由 nginx 的 $host 写入，语义是「客户端访问时用的域名」，不含端口；
-    // 若 nginx 用了 $http_host，则会带上 :443，可据此反推协议。
-    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
-    const aliasProto = String(req.headers['x-forwarded-ssl'] || req.headers['x-url-scheme'] || '').trim().toLowerCase();
+    // 协议由 resolveScheme 统一判定 —— nginx 是标准模板不传 X-Forwarded-Proto 时，
+    // 用 PUBLIC_SCHEME=https 一行配置强制即可（只填协议，不用填域名）。
+    // PUBLIC_ORIGIN 只在「连 Host 都传不过来」这种异常情况才需要，正常不用配。
     const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-    let scheme = proto;
-    if (!scheme && aliasProto) scheme = (aliasProto === 'on' || aliasProto === 'https') ? 'https' : 'http';
-    if (!scheme && /:443$/.test(host)) scheme = 'https';
-    if (!scheme) scheme = String(process.env.PUBLIC_ORIGIN || '').toLowerCase().startsWith('https://') ? 'https' : 'http';
+    const scheme = resolveScheme(req);
     const derived = host ? scheme + '://' + host.replace(/:443$/, '') : '';
     const origin = String(process.env.PUBLIC_ORIGIN || derived || ('http://localhost:' + PORT)).replace(/\/+$/, '');
-    if (!derived && !process.env.PUBLIC_ORIGIN) {
+    // 只在「真的可能拼错」时提示，不阻断登录流程
+    if (!host && !process.env.PUBLIC_ORIGIN) {
       console.warn('[auth] 推导不出回调域名：反代未传 Host。请检查 nginx 的 proxy_set_header Host $host;');
-    } else if (!proto && !aliasProto && scheme === 'http' && !process.env.PUBLIC_ORIGIN) {
-      // 只提示不阻断：万一 nginx 真的是 HTTP 入口，这个回调地址就是对的
-      console.warn('[auth] 未收到 X-Forwarded-Proto，回调地址按 http 推导为 ' + origin);
-      console.warn('[auth] 若 nginx 是 HTTPS 入口，请补一行：proxy_set_header X-Forwarded-Proto $scheme;');
-      console.warn('[auth] 否则钉钉会报 redirect_uri 不匹配。也可设 PUBLIC_ORIGIN 兜底。');
+    } else if (scheme === 'http' && !process.env.PUBLIC_SCHEME && !process.env.PUBLIC_ORIGIN
+      && !req.headers['x-forwarded-proto'] && !req.headers['x-forwarded-ssl'] && !req.headers['x-url-scheme']) {
+      // 反代没给协议线索，只能按 http 推导。若入口其实是 HTTPS，钉钉会报 redirect_uri 不匹配。
+      console.warn('[auth] 回调地址按 http 推导为 ' + origin + '（未收到任何协议线索）');
+      console.warn('[auth] 若 nginx 是 HTTPS 入口，在 .env 里加一行 PUBLIC_SCHEME=https 即可，然后 docker compose up -d');
+      console.warn('[auth] 也可以在 nginx 模板补 proxy_set_header X-Forwarded-Proto $scheme; 二选一');
     }
     const callbackUrl = origin + '/api/auth/dingtalk/callback';
     send(res, 200, { success: true, url: dingtalk.getQrConnectUrl(callbackUrl, state, dingtalkCfg(cfg).appKey) });
@@ -1367,6 +1395,9 @@ server.listen(PORT, () => {
   console.log('  对外域名 : ' + (process.env.PUBLIC_ORIGIN
     ? process.env.PUBLIC_ORIGIN + '（PUBLIC_ORIGIN 固定）'
     : '未设置（按反代 Host / X-Forwarded-Host 动态推导，纯后端推荐这样）'));
+  console.log('  外部协议 : ' + (process.env.PUBLIC_SCHEME
+    ? process.env.PUBLIC_SCHEME + '（PUBLIC_SCHEME 强制）'
+    : '按反代头自动识别（nginx 未传 X-Forwarded-Proto 时默认为 http）'));
   console.log('  对话限流 : ' + (RATE_LIMIT > 0
     ? '每 IP ' + RATE_LIMIT + ' 次 / ' + (RATE_WINDOW_MS / 1000) + ' 秒'
     : '未启用'));
