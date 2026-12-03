@@ -297,15 +297,27 @@ function resolveScheme(req) {
 
 // 会话 Cookie：HttpOnly 防 XSS 读取，SameSite=Lax 防跨站携带，HTTPS 场景补 Secure 防明文回传
 //
-// 例外：绕过 nginx 直接访问（没有任何转发头、来源是本机回环）时不给 Secure。
-// 否则在 http://127.0.0.1:8788 上调试后台，浏览器会直接丢弃这个 Cookie，登录态永远存不住。
+// 加不加 Secure，取决于「浏览器地址栏里到底是什么协议」，不能只看 PUBLIC_SCHEME：
+//   PUBLIC_SCHEME 描述的是「对外入口」的协议，但运维经常在 http 上直连管理口调试
+//   （内网 IP:8788），这时如果按 PUBLIC_SCHEME 加 Secure，浏览器会直接丢弃 Cookie，
+//   表现是「扫码登录成功但立刻掉登录」——极难排查。
+//
+// 判定顺序：
+//   1) resolveScheme 不是 https → 不加（纯 http 部署，确定安全）
+//   2) 有任一转发头 → 说明经过了反代，客户端看到的就是 PUBLIC_SCHEME 那个协议 → 加
+//   3) 无转发头 → 是直连。只有来源确实是回环/私网（本机调试、内网直连管理口）才不加；
+//      其他情况保守加 Secure。
+//      注意 Docker 下 remoteAddress 是网桥地址（如 172.19.0.1），不是 127.0.0.1，
+//      所以私有网段必须一起算进「直连」，否则 http 直连管理口会被误判成反代。
 function cookieSecure(req) {
   if (resolveScheme(req) !== 'https') return false;
   const forwarded = req.headers['x-real-ip'] || req.headers['x-forwarded-for']
     || req.headers['x-forwarded-host'] || req.headers['x-forwarded-proto'];
   if (forwarded) return true;
   const raw = String((req.socket && req.socket.remoteAddress) || '');
-  return !/^(::1|::ffff:127\.|127\.)/.test(raw);
+  // 回环 + 私有网段（含 Docker 默认网桥 172.17~172.31）视为直连
+  const direct = /^(::1|::ffff:127\.|127\.|::ffff:10\.|10\.|::ffff:172\.(1[6-9]|2\d|3[01])\.|172\.(1[6-9]|2\d|3[01])\.|::ffff:192\.168\.|192\.168\.|::ffff:169\.254\.|169\.254\.|fe80:)/i;
+  return !direct.test(raw);
 }
 function isHttps(req) {
   return resolveScheme(req) === 'https';
