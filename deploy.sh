@@ -174,6 +174,19 @@ ENV_FILE="$INSTALL_DIR/.env"
 if [ -f "$ENV_FILE" ]; then
   cp "$ENV_FILE" "$ENV_FILE.bak.$(date +%Y%m%d%H%M%S)"
   info "已备份旧 .env"
+  # 本步是「覆盖」不是「合并」：脚本顶部的值会盖掉服务器上改过的值。
+  # 下面几个开关一旦被静默改回，后果比较重（后台失去鉴权 / 钉钉回调失败），单独提示。
+  _old_auth="$(grep -E '^ADMIN_NO_AUTH=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" || true)"
+  _old_scheme="$(grep -E '^PUBLIC_SCHEME=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" || true)"
+  if [ -n "$_old_auth" ] && [ "$_old_auth" != "$ADMIN_NO_AUTH" ]; then
+    warn "ADMIN_NO_AUTH 将被覆盖：服务器上原值 ${_old_auth} → 脚本顶部值 ${ADMIN_NO_AUTH}"
+    if [ "$ADMIN_NO_AUTH" = "1" ] && [ "$_old_auth" = "0" ]; then
+      warn "  这是从「有鉴权」降级为「免鉴权」，后台将不再校验登录。若不想这样，先把脚本顶部改成 0。"
+    fi
+  fi
+  if [ -n "$_old_scheme" ] && [ "$_old_scheme" != "$PUBLIC_SCHEME" ]; then
+    warn "PUBLIC_SCHEME 将被覆盖：服务器上原值 '${_old_scheme}' → 脚本顶部值 '${PUBLIC_SCHEME}'"
+  fi
 fi
 cat > "$ENV_FILE" <<EOF
 # 由 deploy.sh 生成于 $(date '+%Y-%m-%d %H:%M:%S')
