@@ -509,6 +509,90 @@ frame-src  https://ai.example.com
 
 HTTPS 页面只能嵌 HTTPS 地址，所以本服务必须走 HTTPS 反代。
 
+### 6. 接入业务系统用户登录（跨域名场景）
+
+默认对话接口匿名可调。要让只有已登录业务系统的用户才能对话，开启用户令牌认证：
+
+**接鲸天系统（最简配置）**：
+
+```bash
+USER_AUTH=1
+USER_AUTH_PROVIDER=ztocc
+```
+
+鲸天登录令牌存在 `localStorage.MICRO_APP_MAIN_TOKEN_KEY`（cookie 里的 `token` 优先）。服务端拿它 POST 到 `https://gateway.ztocc.com//uas/user/queryDetailInfo`，带 `authtoken` 和裸 `Authorization` 头（**没有 Bearer 前缀**）。
+
+**判定方式**：网关对有效令牌返回 **HTTP 200**、无效令牌返回 **401/403**，服务端只看状态码。该接口业务体是加密的，明文请求会拿到空 body——这是正常的，**不影响身份判定**，不要因为 body 为空就当成令牌失效。
+
+宿主页面（jt.ztocc.com）只需加一行，embed.js 会自动读宿主 localStorage 的令牌并推给气泡 iframe（每分钟同步一次，覆盖续期）：
+
+```html
+<script src="https://气泡域名/embed.js" data-title="小冷" data-auto-token></script>
+```
+
+`data-auto-token` 依次读取 `MICRO_APP_MAIN_TOKEN_KEY`、`APP_TOKEN_KEY`、`authorization` 三个 localStorage key，取到即作为登录令牌。若不希望自动读取，可去掉该属性，改为手动传：
+
+```html
+<script src="https://气泡域名/embed.js" data-title="小冷"></script>
+<script>
+  window.ZtoChatAuth.setToken(localStorage.getItem('MICRO_APP_MAIN_TOKEN_KEY'))
+  // 用户登出时：window.ZtoChatAuth.clearToken()
+</script>
+```
+
+#### 备选：同域反代部署（本项目未采用，供参考）
+
+若气泡没有独立域名、而是挂在宿主域名子路径（如 `jt.ztocc.com/ai/`）下，iframe 与宿主同源，气泡会直接读宿主 localStorage（`tryReadParentToken`），同样无需 `setToken`。构建方式：
+
+```bash
+VITE_BASE=ai pnpm build     # 不带前导斜杠；写 /ai/ 会被 Git Bash 改写成 Windows 绝对路径
+```
+
+产物资源与 API 路径自动带上 `/ai/` 前缀。nginx 只需一段：
+
+```nginx
+location /ai/ {
+    proxy_pass http://127.0.0.1:8787/;   # 末尾斜杠必须带：剥掉 /ai/ 前缀再转发
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;                  # SSE 必须关缓冲
+    proxy_read_timeout 300s;
+}
+```
+
+页面引入 `<script src="/ai/embed.js" data-title="小冷"></script>`，无需 `data-auto-token`。部署后验证 `/ai/api/ping` 返回 `authRequired:true`。
+
+**接其他系统（通用模式）**，服务端配置（`$INSTALL_DIR/.env`，改完 `docker compose up -d`，不要用 `restart`）：
+
+```bash
+USER_AUTH=1
+USER_AUTH_VERIFY_URL=https://订单系统域名/api/user/verify
+USER_AUTH_TIMEOUT_MS=3000
+USER_AUTH_CACHE_SEC=300
+```
+
+业务系统的校验接口约定：`GET <URL>?token=<令牌>`，同时带 `Authorization: Bearer <令牌>`。HTTP 2xx 视为有效；返回 JSON 里 `valid:false`、`success:false`，或 `code` 为非 0 且非 200 的数字，视为无效。无严格要求返回结构，`200` 空响应也算通过。
+
+**宿主页面**（业务系统页面，登录成功后调用一次；令牌刷新时再调一次）：
+
+```html
+<script src="https://ai.example.com/embed.js" data-title="小冷"></script>
+<script>
+  // 把当前登录用户的令牌交给气泡，只走 postMessage，不写 localStorage
+  window.ZtoChatAuth.setToken('<当前用户的登录令牌>')
+  // 用户登出时：window.ZtoChatAuth.clearToken()
+</script>
+```
+
+开启 `USER_AUTH` 后：
+
+- 未收到令牌时气泡输入框禁用并提示先登录；直接打 `/api/chat`、`/api/chat/stream`、`/api/sidebar`（值班表/下载链接/FAQ）一律 401。`/api/ping` 保持匿名，仅用于前端探测连接状态。
+- 只拿到气泡静态页面（`/widget`）而没有令牌时，页面可见但无法对话、拉不到业务数据——这正是防「从 F12 抄走域名直接访问」的边界。
+- 令牌只存在 iframe 内存，页面刷新后需宿主重新调用 `setToken`。
+- 校验接口不可达或超时一律不放行（fail-closed）；恢复后自动可用。成功结果按令牌缓存 `USER_AUTH_CACHE_SEC` 秒，避免每条 SSE 都打业务系统接口。
+- 不配 `USER_AUTH` 时行为完全不变，适合本地/内网调试。
+
 ---
 
 ## 日常运维
@@ -703,7 +787,8 @@ https://你的域名/api/auth/dingtalk/callback
 
 | 面 | 现状 | 兜底手段 |
 | --- | --- | --- |
-| `POST /api/chat`、`POST /api/chat/stream` | 匿名可调，不校验 `Origin` / `Referer`，不返回 CORS 头。任何能访问到业务口的人都能消耗百炼额度 | `CHAT_RATE_LIMIT` + `SSE_MAX_CONCURRENT` 限速；要真正拦人只能在 nginx 做 `Referer` 白名单或接统一网关鉴权 |
+| `POST /api/chat`、`POST /api/chat/stream` | 默认匿名可调，不校验 `Origin` / `Referer`，不返回 CORS 头。任何能访问到业务口的人都能消耗百炼额度 | `CHAT_RATE_LIMIT` + `SSE_MAX_CONCURRENT` 限速；要按用户拦人，配 `USER_AUTH=1` 接业务系统登录令牌（见「6. 接入业务系统用户登录」），或在 nginx 做 `Referer` 白名单 / 统一网关鉴权 |
+| `GET /api/sidebar` | 默认匿名可读值班表/下载链接/FAQ | 开启 `USER_AUTH` 后同样要求令牌，401 拒绝 |
 | `GET /api/sidebar` | 公开可读。**未授权访客也能拿到 `staff` 里的姓名和钉钉号**（仅隐去 `isAdmin` / `userId`），用于气泡里点击唤起钉钉单聊 | 这是功能所需，无法关。介意的话不要把敏感岗位人员写进「人员设置」 |
 | `GET /uploads/*` | 公开可读。上传的头像/图标任何人拿到 URL 都能看 | 只放公开素材，别传内部截图 |
 | `ADMIN_NO_AUTH=1` | 后台完全不鉴权，`isAdmin()` 第一行就短路返回 `true` | 必须配合 `ADMIN_BIND=127.0.0.1` 或内网 nginx 使用 |

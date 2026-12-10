@@ -59,7 +59,22 @@ const IMGPROXY_MAX_HOPS = envNum('IMGPROXY_MAX_HOPS', 3, 0); // 图片代理最�
 const IMGPROXY_CACHE_SEC = envNum('IMGPROXY_CACHE_SEC', 3600, 0); // 图片代理响应缓存秒数，0 = 不缓存
 // 后台会话
 const ADMIN_SESSION_TTL_HOURS = envNum('ADMIN_SESSION_TTL_HOURS', 168, 1); // 登录态有效期（小时）
-const ADMIN_LOGIN_STATE_TTL_SEC = envNum('ADMIN_LOGIN_STATE_TTL_SEC', 300, 30); // 钉钉 OAuth state 有效期
+const ADMIN_LOGIN_STATE_TTL_SEC = envNum('ADMIN_LOGIN_STATE_TTL_SEC', 300, 30);
+
+// ---------- 用户令牌认证（气泡对话）----------
+// USER_AUTH=1 后，POST /api/chat 与 POST /api/chat/stream 必须带 Authorization: Bearer <token>。
+// 服务端拿 token 调 USER_AUTH_VERIFY_URL 向业务系统校验身份；校验失败或接口不可用一律 401（fail-closed）。
+// 宿主页面通过 embed.js 的 window.ZtoChatAuth.setToken() 把登录令牌传给 iframe。
+const USER_AUTH = /^(1|true|yes|on)$/i.test(String(process.env.USER_AUTH || ''));
+const USER_AUTH_VERIFY_URL = String(process.env.USER_AUTH_VERIFY_URL || '');
+const USER_AUTH_TIMEOUT_MS = envNum('USER_AUTH_TIMEOUT_MS', 3000, 100);
+const USER_AUTH_CACHE_SEC = envNum('USER_AUTH_CACHE_SEC', 300, 0);
+const USER_AUTH_QUERY_PARAM = String(process.env.USER_AUTH_QUERY_PARAM || 'token');
+// 预设协议：ztocc = 鲸天/中通冷链网关（裸 token + authtoken/Authorization 双头 + POST body）
+const USER_AUTH_PROVIDER = String(process.env.USER_AUTH_PROVIDER || '').toLowerCase();
+const ZTOCC_VERIFY_URL = 'https://gateway.ztocc.com//uas/user/queryDetailInfo';
+const ZTOCC_PLATFORM_CODE = 'ZTOCC_PLAFROM';
+const userAuthCache = new Map(); // token 的 sha256 -> { ok, user, expires }
 
 const DATA_DIR = path.resolve(process.env.DATA_DIR || __dirname); // 运行时数据目录（Docker 里挂 /data）
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -903,6 +918,96 @@ function serveFile(res, filePath, reqPath) {
   });
 }
 
+// ---------- 用户令牌校验 ----------
+// 从 Authorization: Bearer <token> 取令牌；校验接口按 2xx + 显式失败标志判断。
+// 结果按 token 摘要缓存，避免每条 SSE 都打业务系统接口；校验接口异常时不放行。
+function extractUserToken(req) {
+  const raw = String(req.headers.authorization || '');
+  const m = /^Bearer\s+(.+)$/i.exec(raw);
+  if (m) return m[1].trim();
+  // 兼容裸 token：鲸天网关等系统直接把 token 放在 Authorization / authtoken 头里
+  return (raw || String(req.headers.authtoken || '')).trim();
+}
+
+async function verifyUserToken(req) {
+  if (!USER_AUTH) return { ok: true };
+  const token = extractUserToken(req);
+  if (!token) return { ok: false, error: '请先登录业务系统后再使用智能助理' };
+
+  const key = crypto.createHash('sha256').update(token).digest('hex');
+  const hit = userAuthCache.get(key);
+  if (hit && hit.expires > Date.now()) {
+    return hit.ok
+      ? { ok: true, user: hit.user }
+      : { ok: false, error: '登录已失效，请重新登录业务系统' };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), USER_AUTH_TIMEOUT_MS);
+  try {
+    let reqUrl, fetchOpts;
+    if (USER_AUTH_PROVIDER === 'ztocc') {
+      // 鲸天网关：token 直接当 Authorization 值（无 Bearer 前缀），authtoken 头与 body 里也要带
+      reqUrl = USER_AUTH_VERIFY_URL || ZTOCC_VERIFY_URL;
+      fetchOpts = {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept-Encoding': 'identity',
+          'client-Type': 'pc',
+          'PlatformCode': ZTOCC_PLATFORM_CODE,
+          'authtoken': token,
+          'Authorization': token
+        },
+        body: JSON.stringify({ token })
+      };
+    } else {
+      const url = new URL(USER_AUTH_VERIFY_URL);
+      url.searchParams.set(USER_AUTH_QUERY_PARAM, token);
+      reqUrl = url;
+      fetchOpts = {
+        method: 'GET',
+        headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' }
+      };
+    }
+    const resp = await fetch(reqUrl, { ...fetchOpts, signal: controller.signal });
+    const rawBody = await resp.text();
+    let data = null;
+    try { data = JSON.parse(rawBody); } catch (e) { data = null; }
+    let ok = resp.ok;
+    if (USER_AUTH_PROVIDER === 'ztocc') {
+      // 鲸天网关在 token 有效时返回 200、无效时返回 401/403；
+      // 业务体要求加密，明文请求会拿到空 body，但状态码就是身份判定结果。
+      ok = resp.status === 200;
+      // 若网关偶尔返回可读业务体，以其中 code 为准二次确认，避免误放行。
+      if (data && typeof data === 'object' && data.code !== undefined) {
+        ok = String(data.code) === '200' && data.success !== false;
+      }
+    } else if (ok && data && typeof data === 'object') {
+      if (data.valid === false || data.success === false) ok = false;
+      if (typeof data.code === 'number' && data.code !== 0 && data.code !== 200) ok = false;
+      if (typeof data.code === 'string' && data.code !== '200' && data.code !== '0') ok = false;
+    }
+    const user = USER_AUTH_PROVIDER === 'ztocc'
+      ? (data?.data || null)
+      : (data && typeof data === 'object' ? (data.user || (data.data && data.data.user) || null) : null);
+    if (USER_AUTH_CACHE_SEC > 0) {
+      userAuthCache.set(key, { ok, user, expires: Date.now() + USER_AUTH_CACHE_SEC * 1000 });
+      if (userAuthCache.size > 5000) {
+        const now = Date.now();
+        for (const [k, v] of userAuthCache) if (v.expires <= now) userAuthCache.delete(k);
+        if (userAuthCache.size > 5000) userAuthCache.clear();
+      }
+    }
+    return ok ? { ok: true, user } : { ok: false, error: '登录已失效，请重新登录业务系统' };
+  } catch (e) {
+    // 校验服务不可达 / 超时：不放行，也不缓存失败，恢复后立即可用
+    return { ok: false, error: '用户认证服务暂时不可用，请稍后再试' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // ---------- 主服务 ----------
 // 分端口时：公共端口只留气泡/对话，后台页面与后台接口只在管理端口响应
 function isAdminPath(pathname, method) {
@@ -960,7 +1065,8 @@ async function handleRequest(req, res) {
       mode: isUsableAppId(cfg.appId) ? 'app' : (isUsableModel(cfg.model) ? 'model' : 'none'),
       configured: configReady(cfg),
       appReady: isUsableAppId(cfg.appId) && isUsableKey(cfg.apiKey),
-      modelReady: isUsableModel(cfg.model) && isUsableKey(cfg.apiKey)
+      modelReady: isUsableModel(cfg.model) && isUsableKey(cfg.apiKey),
+      authRequired: USER_AUTH
     });
     return;
   }
@@ -1141,6 +1247,11 @@ async function handleRequest(req, res) {
 
   // ---------- 侧边栏配置中台 ----------
   if (req.method === 'GET' && req.url.split('?')[0] === '/api/sidebar') {
+    // 开启用户认证后，业务数据（值班表/下载链接/FAQ）也必须登录才能拿
+    if (USER_AUTH) {
+      const auth = await verifyUserToken(req);
+      if (!auth.ok) { send(res, 401, { success: false, error: auth.error }); return; }
+    }
     const sb = loadSidebar();
     // 公共端只下发气泡需要的字段；管理员才拿 isAdmin/userId
     const config = isAdmin(req) ? sb : {
@@ -1238,6 +1349,8 @@ async function handleRequest(req, res) {
   // 对话流式接口：智能体应用与模型直调两种模式均支持
   if (req.method === 'POST' && req.url.split('?')[0] === '/api/chat/stream') {
     if (tooManyRequests(req)) { send(res, 429, { success: false, error: '请求过于频繁，请稍后再试' }); return; }
+    const auth = await verifyUserToken(req);
+    if (!auth.ok) { send(res, 401, { success: false, error: auth.error }); return; }
     // 全局并发上限：超过直接 429，避免高并发把服务器内存/CPU 拖垮
     if (activeStreams >= MAX_CONCURRENT_STREAMS) { send(res, 429, { success: false, error: '当前咨询人数较多，请稍等几秒再试' }); return; }
     activeStreams++;
@@ -1307,6 +1420,8 @@ async function handleRequest(req, res) {
   // 对话接口
   if (req.method === 'POST' && req.url.split('?')[0] === '/api/chat') {
     if (tooManyRequests(req)) { send(res, 429, { success: false, error: '请求过于频繁，请稍后再试' }); return; }
+    const auth = await verifyUserToken(req);
+    if (!auth.ok) { send(res, 401, { success: false, error: auth.error }); return; }
     const cfg = loadConfig();
     if (!isUsableKey(cfg.apiKey)) {
       send(res, 200, { success: false, error: '未配置有效的 API Key，请在管理后台「模型设置」填写真实 Key' });
@@ -1431,6 +1546,14 @@ if (ADMIN_ENABLED && !ADMIN_NO_AUTH && !ADMIN_TOKEN && !dingtalkReady(loadConfig
   process.exit(1);
 }
 
+if (USER_AUTH && !USER_AUTH_VERIFY_URL && USER_AUTH_PROVIDER !== 'ztocc') {
+  console.error('');
+  console.error('  [启动失败] USER_AUTH=1 已开启用户认证，但没配 USER_AUTH_VERIFY_URL。');
+  console.error('  请填写业务系统的令牌校验接口地址；不接认证请去掉 USER_AUTH 或设为 0。');
+  console.error('');
+  process.exit(1);
+}
+
 if (ADMIN_ENABLED && ADMIN_NO_AUTH) {
   console.warn('');
   console.warn('  [注意] 已设置 ADMIN_NO_AUTH=1，管理后台不做任何鉴权。');
@@ -1477,6 +1600,11 @@ server.listen(PORT, () => {
   console.log('  外部协议 : ' + (process.env.PUBLIC_SCHEME
     ? process.env.PUBLIC_SCHEME + '（PUBLIC_SCHEME 强制）'
     : '按反代头自动识别（nginx 未传 X-Forwarded-Proto 时默认为 http）'));
+  console.log('  用户认证 : ' + (!USER_AUTH
+    ? '未开启（对话接口匿名可调，仅限本地/内网）'
+    : USER_AUTH_PROVIDER === 'ztocc'
+      ? '已开启（鲸天网关校验：' + (USER_AUTH_VERIFY_URL || ZTOCC_VERIFY_URL) + '）'
+      : '已开启（对话接口必须带业务系统令牌，校验：' + USER_AUTH_VERIFY_URL + '）'));
   console.log('  对话限流 : ' + (RATE_LIMIT > 0
     ? '每 IP ' + RATE_LIMIT + ' 次 / ' + (RATE_WINDOW_MS / 1000) + ' 秒'
     : '未启用'));

@@ -1,8 +1,54 @@
 (() => {
+  // 用户令牌认证：宿主页面登录成功后调用 window.ZtoChatAuth.setToken(token)。
+  // 令牌只在内存中转给气泡 iframe，不写 localStorage、不进 URL。
+  let userToken = ''
+  let frameReady = false
+  let widgetFrame = null
+  function pushToken() {
+    if (!frameReady || !widgetFrame || !widgetFrame.contentWindow || !userToken) return
+    widgetFrame.contentWindow.postMessage({ source: 'zto-ai-widget-auth', type: 'token', token: userToken }, serviceOrigin)
+  }
+  if (!window.ZtoChatAuth) {
+    window.ZtoChatAuth = {
+      setToken(token) { userToken = typeof token === 'string' ? token : ''; pushToken() },
+      clearToken() { userToken = ''; pushToken() }
+    }
+  }
+
+  // data-auto-token：embed.js 运行在宿主页面，直接读宿主 localStorage 的登录令牌并推给气泡 iframe。
+  // 跨域嵌入时宿主只需加一行 <script ... data-auto-token>，不必自己写 setToken。
+  // 鲸天 jt.ztocc.com 的令牌在 MICRO_APP_MAIN_TOKEN_KEY（兼容另外两个常见 key）。
+  const autoToken = () => {
+    const keys = ['MICRO_APP_MAIN_TOKEN_KEY', 'APP_TOKEN_KEY', 'authorization']
+    for (const key of keys) {
+      try {
+        const value = localStorage.getItem(key)
+        if (value) return value
+      } catch { /* 隐私模式：跳过 */ }
+    }
+    return ''
+  }
+  // 定时轮询：覆盖宿主续期/重新登录导致 localStorage 里的令牌变更。
+  let autoTimer = null
+  function startAutoToken() {
+    const read = () => {
+      const t = autoToken()
+      if (t !== userToken) window.ZtoChatAuth.setToken(t)
+    }
+    read()
+    if (autoTimer) clearInterval(autoTimer)
+    autoTimer = setInterval(read, 60 * 1000)
+  }
+
   if (document.querySelector('iframe[data-zto-ai-widget]')) return
   const script = document.currentScript
   if (!script) return
-  const serviceOrigin = new URL(script.src).origin
+  const scriptUrl = new URL(script.src)
+  const serviceOrigin = scriptUrl.origin
+  // 支持部署到子路径：/ai/embed.js -> /ai/widget
+  const basePath = scriptUrl.pathname.endsWith('/embed.js')
+    ? scriptUrl.pathname.slice(0, -'embed.js'.length)
+    : '/'
   const side = script.dataset.position === 'left' ? 'left' : 'right'
   const sideGap = Number(script.dataset.side) || 24
   const bottomGap = Number(script.dataset.bottom) || 24
@@ -12,7 +58,9 @@
   const MARGIN = 8
   const POS_KEY = 'zto-ai-widget-pos'
   const frame = document.createElement('iframe')
-  const url = new URL('/widget', serviceOrigin)
+  const url = new URL(basePath + 'widget', serviceOrigin)
+  // 告诉 iframe 父页面来源，用于严格校验 postMessage 的 event.origin（不依赖 referrer）
+  try { if (location.origin && location.origin !== 'null') url.searchParams.set('parent', location.origin) } catch (e) { /* file:// 等场景跳过 */ }
   // 仅嵌入方显式指定 data-title 时才覆盖名称，否则用管理后台「机器人形象」配置
   if (script.dataset.title) url.searchParams.set('title', script.dataset.title)
   frame.src = url.toString()
@@ -38,6 +86,12 @@
   let state = 'collapsed' // collapsed(80×80 球) | drag(全屏拖动中) | open(聊天窗) | maximized(全屏聊天)
   applyCollapsed()
   document.body.appendChild(frame)
+  widgetFrame = frame
+  frame.addEventListener('load', () => { frameReady = true; pushToken() })
+  pushToken() // iframe 可能已同步加载完成（缓存场景）
+
+  // 宿主声明了 data-auto-token 时，自动读宿主 localStorage 令牌并推给 iframe
+  if (script.dataset.autoToken !== undefined) startAutoToken()
 
   function loadPos() {
     try {

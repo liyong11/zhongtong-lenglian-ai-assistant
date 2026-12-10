@@ -1,9 +1,11 @@
 <script setup>
 import { onMounted, ref } from 'vue'
+import { apiUrl, withBase } from '../apiBase.js'
 
 // 独立登录页：管理后台未登录时跳转到这里（对标 houpe-auth 的 /auth/login）
 const query = new URLSearchParams(location.search)
-const redirect = (query.get('redirect') || '/admin').startsWith('/') && !(query.get('redirect') || '').startsWith('//') && query.get('redirect') !== '/login' ? query.get('redirect') : '/admin'
+const defaultRedirect = withBase('/admin')
+const redirect = (query.get('redirect') || defaultRedirect).startsWith('/') && !(query.get('redirect') || '').startsWith('//') && query.get('redirect') !== withBase('/login') ? query.get('redirect') : defaultRedirect
 const error = ref(query.get('error') || '')
 const busy = ref(false)
 const checking = ref(true)
@@ -15,7 +17,7 @@ const isInDingTalk = navigator.userAgent.toLowerCase().includes('dingtalk')
 function gotoDingtalk() {
   busy.value = true
   error.value = ''
-  fetch('/api/auth/dingtalk/url?redirect=' + encodeURIComponent(redirect))
+  fetch(apiUrl('/api/auth/dingtalk/url?redirect=' + encodeURIComponent(redirect)))
     .then(response => response.json())
     .then(data => {
       if (data.url) window.location.href = data.url
@@ -34,7 +36,7 @@ function autoLogin() {
         corpId: corpId.value,
         onSuccess: async result => {
           try {
-            const data = await fetch('/api/auth/dingtalk/auto', {
+            const data = await fetch(apiUrl('/api/auth/dingtalk/auto'), {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ authCode: result.code }),
@@ -53,7 +55,7 @@ function autoLogin() {
 
 onMounted(async () => {
   try {
-    const data = await fetch('/api/auth/me').then(response => response.json())
+    const data = await fetch(apiUrl('/api/auth/me')).then(response => response.json())
     dingtalkReady.value = Boolean(data.dingtalkConfigured)
     corpId.value = data.corpId || ''
     // 已登录（会话还在）直接进目标页

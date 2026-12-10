@@ -3,15 +3,41 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { renderMessage } from '../renderMessage.mjs'
 import { consumeSseStream } from '../streamResponse.mjs'
 import { createLauncherAnim } from '../launcherAnim.js'
+import { apiUrl } from '../apiBase.js'
 
 const params = new URLSearchParams(location.search)
 // 名称优先级：嵌入方显式传参 title > 后台「机器人形象」配置 > 默认“小冷”
 const urlTitle = params.get('title') || ''
 const embedded = window.parent !== window
+// 父页面来源：优先用 embed.js 写入 URL 的 parent 参数（比 referrer 可靠，不受 Referrer-Policy 影响）
 const parentOrigin = (() => {
-  try { return document.referrer ? new URL(document.referrer).origin : '*' }
-  catch { return '*' }
+  try {
+    const p = params.get('parent')
+    if (p) return new URL(p).origin
+    return document.referrer ? new URL(document.referrer).origin : '*'
+  } catch { return '*' }
 })()
+
+// ---------- 用户令牌认证 ----------
+// 服务端开启 USER_AUTH 后，宿主页面登录成功时通过 postMessage 把令牌传进来。
+// 令牌只存内存、不写 localStorage；页面刷新后需宿主重新传入。
+const authRequired = ref(false)
+const authToken = ref('')
+const authBlocked = computed(() => authRequired.value && !authToken.value)
+let authListener = null
+
+// 同域嵌入（气泡反代到宿主域名下）时，直接读宿主登录态，宿主页面无需改代码。
+// 鲸天 jt.ztocc.com 的登录令牌存在 localStorage.MICRO_APP_MAIN_TOKEN_KEY。
+function tryReadParentToken() {
+  if (!embedded || parentOrigin === '*' || location.origin !== parentOrigin) return
+  try {
+    const store = window.parent.localStorage
+    for (const key of ['MICRO_APP_MAIN_TOKEN_KEY', 'APP_TOKEN_KEY', 'authorization']) {
+      const value = store.getItem(key)
+      if (value) { authToken.value = value; return }
+    }
+  } catch { /* 跨域或隐私模式：走 postMessage 通道 */ }
+}
 
 const open = ref(false)
 const maximized = ref(false)
@@ -237,6 +263,7 @@ function restoreLauncherPos(attempt = 0) {
 }
 function openChat() {
   if (launcherAnim) launcherAnim.cancel() // 打开前停止待机动画，避免动画扩框覆盖聊天窗
+  tryReadParentToken() // 每次打开都刷新一次，覆盖宿主重新登录/续期
   open.value = true
   if (!messages.value.length) messages.value.push(makeWelcome())
   notify(maximized.value ? 'maximized' : 'open')
@@ -353,9 +380,22 @@ function chunkText(data) {
 }
 
 // ---------- 生成过程状态：真实进度（思考流来自应用 thoughts，不再用定时器模拟步骤） ----------
+// 拉取侧边栏业务数据；开启用户认证后需带令牌，401 时静默等待宿主补传
+async function loadSidebar() {
+  try {
+    const headers = {}
+    if (authToken.value) headers.Authorization = 'Bearer ' + authToken.value
+    const config = await fetch(apiUrl('/api/sidebar'), { headers })
+    if (!config.ok) return
+    const data = await config.json()
+    if (data.success) sidebar.value = data.config || sidebar.value
+  } catch { /* 网络异常：保留上次数据 */ }
+}
+
 async function send(question = input.value) {
   const prompt = String(question || '').trim()
   if (!prompt || loading.value) return
+  if (authBlocked.value) return // 没拿到宿主登录令牌：输入框已禁用，这里再兜一层
   input.value = ''
   messages.value.push({ role: 'user', content: prompt })
   const history = messages.value
@@ -368,11 +408,14 @@ async function send(question = input.value) {
   await scrollToBottom()
 
   try {
-    const response = await fetch('/api/chat/stream', {
+    const headers = { 'Content-Type': 'application/json' }
+    if (authToken.value) headers.Authorization = 'Bearer ' + authToken.value
+    const response = await fetch(apiUrl('/api/chat/stream'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ prompt, session_id: sessionId.value, messages: history }),
     })
+    if (response.status === 401) throw new Error('登录已失效，请重新登录业务系统后再试')
     if (!response.ok || !response.body) throw new Error(`服务请求失败（${response.status}）`)
     let streamError = ''
     await consumeSseStream(response.body, async ({ event, data }) => {
@@ -408,6 +451,20 @@ async function send(question = input.value) {
 }
 
 onMounted(async () => {
+  // 接收宿主页面传入的登录令牌：只认父窗口，来源不符直接丢弃
+  authListener = (event) => {
+    if (event.source !== window.parent) return
+    if (parentOrigin !== '*' && event.origin !== parentOrigin) return
+    const m = event.data
+    if (!m || m.source !== 'zto-ai-widget-auth' || m.type !== 'token') return
+    const next = typeof m.token === 'string' ? m.token : ''
+    const changed = next !== authToken.value
+    authToken.value = next
+    // 令牌晚于首屏到达时，补拉一次业务数据（首屏可能被 401 拦下）
+    if (changed && next) loadSidebar()
+  }
+  window.addEventListener('message', authListener)
+  tryReadParentToken()
   clockTimer = setInterval(() => { nowTick.value = Date.now() }, 30 * 1000)
   restoreLauncherPos()
   if (full) openChat()
@@ -431,11 +488,11 @@ onMounted(async () => {
   }
   document.addEventListener('click', imageClickListener)
   try {
-    const [ping, config] = await Promise.all([fetch('/api/ping'), fetch('/api/sidebar')])
+    const ping = await fetch(apiUrl('/api/ping'))
     const pingData = await ping.json()
     online.value = pingData.configured === true
-    const data = await config.json()
-    if (data.success) sidebar.value = data.config || sidebar.value
+    authRequired.value = pingData.authRequired === true
+    await loadSidebar()
     // 眨眼：预加载半眯/全闭帧（存在才启用），成功后开始定时眨眼
     if (launcherIsImage.value && blinkImage.value && !reduceMotion) {
       const preHalf = new Image()
@@ -465,6 +522,7 @@ onUnmounted(() => {
   if (launcherAnim) launcherAnim.stop()
   if (imageClickListener) document.removeEventListener('click', imageClickListener)
   if (expandListener) window.removeEventListener('message', expandListener)
+  if (authListener) window.removeEventListener('message', authListener)
 })
 </script>
 
@@ -605,8 +663,9 @@ onUnmounted(() => {
             </div>
           </div>
           <div class="composer">
-            <textarea v-model="input" rows="3" placeholder="请输入你的问题…" aria-label="输入问题" @keydown.enter.exact.prevent="send()" />
-            <div class="composer-footer"><span>Enter 发送 · Shift+Enter 换行</span><button type="button" :disabled="loading || !input.trim()" @click="send()">发送</button></div>
+            <div v-if="authBlocked" class="auth-notice" role="status">请先登录业务系统后再使用智能助理</div>
+            <textarea v-model="input" rows="3" :disabled="authBlocked" :placeholder="authBlocked ? '请从已登录的业务系统页面打开' : '请输入你的问题…'" aria-label="输入问题" @keydown.enter.exact.prevent="send()" />
+            <div class="composer-footer"><span>{{ authBlocked ? '等待业务系统登录态' : 'Enter 发送 · Shift+Enter 换行' }}</span><button type="button" :disabled="loading || authBlocked || !input.trim()" @click="send()">发送</button></div>
           </div>
         </main>
       </div>

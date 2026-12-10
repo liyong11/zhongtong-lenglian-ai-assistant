@@ -1,6 +1,7 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
 import { formatDuty, parseDuty } from '../dutyText.mjs'
+import { apiUrl, withBase } from '../apiBase.js'
 
 const svg = d => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}</svg>`
 const sections = [
@@ -61,10 +62,10 @@ function headers(json = false) {
   }
 }
 async function request(url, options = {}) {
-  const response = await fetch(url, { ...options, headers: { ...headers(Boolean(options.body)), ...(options.headers || {}) } })
+  const response = await fetch(apiUrl(url), { ...options, headers: { ...headers(Boolean(options.body)), ...(options.headers || {}) } })
   if (response.status === 401) {
     // 已配置钉钉登录时跳独立登录页，否则回落到管理令牌输入
-    if (dingtalkReady.value && !me.value) window.location.href = '/login?redirect=/admin'
+    if (dingtalkReady.value && !me.value) window.location.href = withBase('/login?redirect=' + encodeURIComponent(withBase('/admin')))
     else locked.value = true
     throw new Error('需要登录管理后台')
   }
@@ -78,16 +79,16 @@ async function request(url, options = {}) {
 // ---------- 登录态探测（钉钉登录对接 houpe-auth 同款流程，登录页在 /login） ----------
 async function checkAuth() {
   try {
-    const data = await fetch('/api/auth/me').then(response => response.json())
+    const data = await fetch(apiUrl('/api/auth/me')).then(response => response.json())
     dingtalkReady.value = Boolean(data.dingtalkConfigured)
     if (data.loggedIn && data.user) { me.value = data.user; return true }
   } catch { /* 服务未起时按未登录处理 */ }
   return false
 }
 async function logout() {
-  try { await fetch('/api/auth/logout', { method: 'POST' }) } catch { /* 忽略网络错误，本地照常登出 */ }
+  try { await fetch(apiUrl('/api/auth/logout'), { method: 'POST' }) } catch { /* 忽略网络错误，本地照常登出 */ }
   sessionStorage.removeItem('zto_admin_token')
-  window.location.href = '/login?redirect=/admin'
+  window.location.href = withBase('/login?redirect=' + encodeURIComponent(withBase('/admin')))
 }
 function applySidebar(config = {}) {
   const duty = config.onDuty || {}
@@ -102,7 +103,7 @@ async function load() {
   loading.value = true
   locked.value = false
   try {
-    const side = await fetch('/api/sidebar').then(response => response.json())
+    const side = await fetch(apiUrl('/api/sidebar')).then(response => response.json())
     if (side.success) applySidebar(side.config)
     const data = await request('/api/admin/settings')
     Object.assign(settings, data.settings)

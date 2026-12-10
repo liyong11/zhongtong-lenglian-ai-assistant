@@ -1,4 +1,5 @@
 import MarkdownIt from 'markdown-it'
+import { apiUrl } from './apiBase.js'
 
 const markdown = new MarkdownIt({ html: false, linkify: true, breaks: true })
 const renderImage = markdown.renderer.rules.image
@@ -13,7 +14,7 @@ markdown.renderer.rules.link_open = (tokens, idx, options, env, self) => {
 
 markdown.renderer.rules.image = (tokens, index, options, env, self) => {
   const src = tokens[index].attrGet('src')
-  if (/^https?:\/\//i.test(src || '')) tokens[index].attrSet('src', `/api/imgproxy?url=${encodeURIComponent(src)}`)
+  if (/^https?:\/\//i.test(src || '')) tokens[index].attrSet('src', apiUrl(`/api/imgproxy?url=${encodeURIComponent(src)}`))
   tokens[index].attrSet('loading', 'lazy')
   tokens[index].attrJoin('class', 'message-image')
   return renderImage(tokens, index, options, env, self)
