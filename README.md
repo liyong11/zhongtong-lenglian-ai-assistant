@@ -93,6 +93,20 @@ vi deploy.sh      # 只改顶部参数区，首次部署用
 sudo ./deploy.sh
 ```
 
+> ⚠️ **顶部参数区只在「首次部署」（`$INSTALL_DIR/.env` 不存在）时生效。**
+> 服务器上已经有 `.env` 时，脚本一行都不改它（防止冲掉你手改的限流/令牌/域名），
+> 此时在顶部填的值会被**静默丢弃** —— 脚本会打 `[注意] 顶部 XXX 不会生效` 提醒你。
+>
+> **已部署过的服务器要改配置（比如开启 SSO），正确做法是直接编辑 `.env`**：
+>
+> ```bash
+> sudo vi /opt/zto-ai-assistant/.env     # 改 USER_AUTH / USER_AUTH_PROVIDER 等
+> sudo ./deploy.sh --config-only         # 等价于 docker compose up -d，重读 .env 并重建容器
+> ```
+>
+> 别用 `docker compose restart`——它只重启进程，不重读 `.env`；也别用 `--reset`，
+> 它会按顶部参数重写 `.env`，把你手改的配置打回默认。
+
 **需要改的只有这几个变量**（脚本顶部，`#` 后面就是说明）：
 
 | 变量 | 改成什么 | 说明 |

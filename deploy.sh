@@ -390,14 +390,27 @@ CHK_UA_URL="$(_env_get USER_AUTH_VERIFY_URL)"
 # 但这意味着「在脚本顶部改的参数」会被静默丢弃 —— 用户以为开了 USER_AUTH，容器里其实还是旧值，
 # 服务端不报错、日志不告警、脚本也不提示，最后就是「以为有鉴权，实际匿名可调」。
 # 所以这里逐项比对，不一致就显式告警，避免安全开关静默失效。
+#
+# 判定依据是「顶部值 ≠ 出厂默认」，不能只看「顶部是否留空」：
+# USER_AUTH / USER_AUTH_QUERY_PARAM / USER_AUTH_TIMEOUT_MS / USER_AUTH_CACHE_SEC
+# 这 4 项的出厂默认本身就不是空串（0 / token / 3000 / 300），用「非空」判会让
+# 只改了超时或缓存的用户也收到告警 —— 告警变噪音，真正的 USER_AUTH 告警反被淹掉。
 if [ "$WRITE_ENV" = "0" ]; then
   _drift=0
   for _k in USER_AUTH USER_AUTH_PROVIDER USER_AUTH_VERIFY_URL USER_AUTH_QUERY_PARAM \
             USER_AUTH_TIMEOUT_MS USER_AUTH_CACHE_SEC VITE_BASE; do
+    # 出厂默认值，必须与上方参数区保持一致
+    case "$_k" in
+      USER_AUTH)             _def="0" ;;
+      USER_AUTH_QUERY_PARAM) _def="token" ;;
+      USER_AUTH_TIMEOUT_MS)  _def="3000" ;;
+      USER_AUTH_CACHE_SEC)   _def="300" ;;
+      *)                     _def="" ;;   # PROVIDER / VERIFY_URL / VITE_BASE 默认空
+    esac
     eval "_top=\"\${${_k}-}\""          # set -u 下，未定义的变量取空而不是报错
     _envv="$(_env_get "$_k")"
-    # 顶部留空 = 没打算改，不参与比对（否则老 .env 会刷一屏无意义告警）
-    if [ -n "$_top" ] && [ "$_top" != "$_envv" ]; then
+    # 顶部保持出厂默认 = 没打算从顶部改，不参与比对（否则老 .env 会刷一屏无意义告警）
+    if [ "$_top" != "$_def" ] && [ "$_top" != "$_envv" ]; then
       warn "顶部 $_k=\"$_top\" 不会生效（.env 里是 \"$_envv\"）"
       _drift=1
     fi
@@ -406,7 +419,7 @@ if [ "$WRITE_ENV" = "0" ]; then
     echo "    原因：.env 已存在时脚本不改动它（避免冲掉你手改的配置），顶部参数只在首次生成 .env 时用。"
     echo "    改法：直接编辑 ${ENV_FILE}，然后执行  ./deploy.sh --config-only"
   fi
-  unset _drift _k _top _envv
+  unset _drift _k _top _envv _def
 fi
 
 # 提前拦住必然启动失败的组合
