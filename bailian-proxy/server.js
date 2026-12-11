@@ -1268,7 +1268,10 @@ async function handleRequest(req, res) {
     // requireAdmin（另一套鉴权，能通过），于是出现「看不到数据却能保存」，
     // 管理员点一下保存就把值班表/下载/FAQ/人员全清空。
     // 注意不能直接用 isAdmin()：ADMIN_NO_AUTH=1 时它恒为 true，会把 USER_AUTH 整个架空。
-    if (USER_AUTH && !hasAdminCredential(req)) {
+    // 但管理端口（ADMIN_PORT 独立端口）上的请求必须放行 —— 那个端口默认只绑 127.0.0.1，
+    // 网络层可达性本身就是隔离手段（README 推荐的部署形态）。少了这条，
+    // ADMIN_NO_AUTH=1 + ADMIN_TOKEN 为空时后台读不到配置，前端会弹「输入管理令牌」却无从输入。
+    if (USER_AUTH && !onAdminPort && !hasAdminCredential(req)) {
       const auth = await verifyUserToken(req);
       if (!auth.ok) { send(res, 401, { success: false, error: auth.error }); return; }
     }
