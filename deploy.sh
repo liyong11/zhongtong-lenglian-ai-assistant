@@ -592,10 +592,11 @@ if [ "$HAS_CURL" = "1" ]; then
     echo "    手动确认：docker compose exec app env | grep USER_AUTH"
   elif [ "$AUTHREQ" = "true" ]; then
     ok "用户认证已生效（/api/ping authRequired=true）"
-    # 反向意图：.env 里是 1，但顶部填了 0 —— 用户可能想关认证。
-    # 不提示的话，他会看到绿色的「已生效」以为关成功了，实际还开着。
+    # 陈述事实 + 给出关闭路径，不假设用户意图。
+    # 顶部 USER_AUTH 出厂默认恒为 0，所以已开认证的机器只要没动过顶部就会命中这里 ——
+    # 不是低频场景，措辞必须中性，否则没打算关认证的运维每次部署都要多想一层。
     if [ "$CHK_USER_AUTH" = "1" ] && [ "$USER_AUTH" = "0" ]; then
-      info "注意：容器里认证是开启的（.env 里 USER_AUTH=1）。若你想关掉，直接编辑 ${ENV_FILE} 改成 0 —— 顶部参数对已存在的 .env 不生效。"
+      info "提示：.env 里 USER_AUTH=1，认证处于开启状态。若需关闭，编辑 ${ENV_FILE} 改为 0 后 --config-only（顶部参数对已存在的 .env 不生效）。"
     fi
   else
     # 走到这里说明容器里认证是关的。只有「本来想开」才算问题，避免无谓告警。
