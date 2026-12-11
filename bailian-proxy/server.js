@@ -1273,7 +1273,18 @@ async function handleRequest(req, res) {
     // ADMIN_NO_AUTH=1 + ADMIN_TOKEN 为空时后台读不到配置，前端会弹「输入管理令牌」却无从输入。
     if (USER_AUTH && !onAdminPort && !hasAdminCredential(req)) {
       const auth = await verifyUserToken(req);
-      if (!auth.ok) { send(res, 401, { success: false, error: auth.error }); return; }
+      if (!auth.ok) {
+        // 未登录：只下发机器人外观（名称 / 头像 / 悬浮按钮图），一行业务数据都不给。
+        // 原先这里直接 401，气泡端 loadSidebar() 收到 401 就 `if (!config.ok) return` 静默放弃，
+        // sidebar 保持无 brand 的初值，模板里的 `brand?.name || '小冷'` / `avatar || 'AI'`
+        // 统统走兜底 —— 表现就是「后台改完机器人形象不生效」，而前后端一个字都不报错，
+        // 运维对着一个已经保存成功的配置查半天。
+        // 外观本身不含任何业务信息，没必要挡在业务鉴权后面；值班表 / 下载链接 / FAQ /
+        // 人员名单仍然只有登录后才给（见下方分支）。authed:false 让前端知道这是降级响应。
+        const pub = loadSidebar();
+        send(res, 200, { success: true, authed: false, config: { brand: pub.brand || {} } });
+        return;
+      }
     }
     const sb = loadSidebar();
     // 公共端只下发气泡需要的字段；管理员才拿 isAdmin/userId

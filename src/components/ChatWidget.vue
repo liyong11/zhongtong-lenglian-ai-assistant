@@ -380,7 +380,9 @@ function chunkText(data) {
 }
 
 // ---------- 生成过程状态：真实进度（思考流来自应用 thoughts，不再用定时器模拟步骤） ----------
-// 拉取侧边栏业务数据；开启用户认证后需带令牌，401 时静默等待宿主补传
+// 拉取侧边栏业务数据；开启用户认证后需带令牌。
+// 未登录时后端仍返回 200，但只给 brand（外观），此时 merge 而非整体替换 ——
+// 整体替换会把已经拿到的值班表 / FAQ / 下载链接冲成 undefined。
 async function loadSidebar() {
   try {
     const headers = {}
@@ -388,7 +390,7 @@ async function loadSidebar() {
     const config = await fetch(apiUrl('/api/sidebar'), { headers })
     if (!config.ok) return
     const data = await config.json()
-    if (data.success) sidebar.value = data.config || sidebar.value
+    if (data.success && data.config) sidebar.value = { ...sidebar.value, ...data.config }
   } catch { /* 网络异常：保留上次数据 */ }
 }
 

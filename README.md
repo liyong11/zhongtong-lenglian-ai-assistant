@@ -611,7 +611,8 @@ USER_AUTH_CACHE_SEC=300
 
 开启 `USER_AUTH` 后：
 
-- 未收到令牌时气泡输入框禁用并提示先登录；直接打 `/api/chat`、`/api/chat/stream`、`/api/sidebar`（值班表/下载链接/FAQ）一律 401。`/api/ping` 保持匿名，仅用于前端探测连接状态。
+- 未收到令牌时气泡输入框禁用并提示先登录；直接打 `/api/chat`、`/api/chat/stream` 一律 401。`/api/ping` 保持匿名，仅用于前端探测连接状态。
+- **`GET /api/sidebar` 例外：未登录也返回 200，但只下发 `brand`（机器人名称/头像/悬浮按钮图），值班表、下载链接、FAQ、人员名单一律不给**，响应体带 `authed:false` 以示降级。机器人外观不含任何业务信息，若连它一起 401，气泡端会静默放弃、回落到代码兜底值（名「小冷」、头像「AI」），表现为「后台改完形象不生效」且前后端都不报错。
 - 只拿到气泡静态页面（`/widget`）而没有令牌时，页面可见但无法对话、拉不到业务数据——这正是防「从 F12 抄走域名直接访问」的边界。
 - 令牌只存在 iframe 内存，页面刷新后需宿主重新调用 `setToken`。
 - 校验接口不可达或超时一律不放行（fail-closed）；恢复后自动可用。成功结果按令牌缓存 `USER_AUTH_CACHE_SEC` 秒，避免每条 SSE 都打业务系统接口。
@@ -836,7 +837,7 @@ https://你的域名/api/auth/dingtalk/callback
 | 面 | 现状 | 兜底手段 |
 | --- | --- | --- |
 | `POST /api/chat`、`POST /api/chat/stream` | 默认匿名可调，不校验 `Origin` / `Referer`，不返回 CORS 头。任何能访问到业务口的人都能消耗百炼额度 | `CHAT_RATE_LIMIT` + `SSE_MAX_CONCURRENT` 限速；要按用户拦人，配 `USER_AUTH=1` 接业务系统登录令牌（见「6. 接入业务系统用户登录」），或在 nginx 做 `Referer` 白名单 / 统一网关鉴权 |
-| `GET /api/sidebar` | 默认匿名可读值班表/下载链接/FAQ | 开启 `USER_AUTH` 后同样要求令牌，401 拒绝 |
+| `GET /api/sidebar` | 默认匿名可读值班表/下载链接/FAQ | 开启 `USER_AUTH` 后业务数据要求令牌；未登录只返回 `brand`（机器人外观），值班表/下载/FAQ/人员 401 拒绝 |
 | `GET /api/sidebar` | 公开可读。**未授权访客也能拿到 `staff` 里的姓名和钉钉号**（仅隐去 `isAdmin` / `userId`），用于气泡里点击唤起钉钉单聊 | 这是功能所需，无法关。介意的话不要把敏感岗位人员写进「人员设置」 |
 | `GET /uploads/*` | 公开可读。上传的头像/图标任何人拿到 URL 都能看 | 只放公开素材，别传内部截图 |
 | `ADMIN_NO_AUTH=1` | 后台完全不鉴权，`isAdmin()` 第一行就短路返回 `true` | 必须配合 `ADMIN_BIND=127.0.0.1` 或内网 nginx 使用 |
