@@ -578,19 +578,36 @@ else
   info "无 curl，跳过 HTTP 验证"
 fi
 
-# ---------- 7b. 验证 USER_AUTH 真的进了容器 ----------
-# compose 用显式 environment 清单，最容易出的错是「.env 写了但没列进 compose」，
-# 表现为 /api/ping 的 authRequired 一直是 false，而日志里看不出任何异常。
-if [ "$CHK_USER_AUTH" = "1" ] && [ "$HAS_CURL" = "1" ]; then
+# ---------- 7b. 报告用户认证的实际状态 ----------
+# 上面 388 行的漂移检测比对的是「脚本顶部 vs .env」这份**意图**，而这里查的是
+# 容器里到底生效了什么 —— 这份**事实**才不会骗人。两者互补：
+#   - 静态比对能提前发现「顶部改了但 .env 没改」（此时容器还没起，只有文本可看）
+#   - 运行时自检能兜住「顶部想关认证但 .env 还是 1」这类静态上不可判定的情况
+# 所以这里**无条件**报告实际状态，不再只在 .env 写了 1 时才检查。
+if [ "$HAS_CURL" = "1" ]; then
   AUTHREQ=$(curl -s --max-time 3 "http://127.0.0.1:${APP_PORT}/api/ping" 2>/dev/null \
             | grep -o '"authRequired":[a-z]*' | cut -d: -f2) || true
-  if [ "$AUTHREQ" = "true" ]; then
+  if [ -z "$AUTHREQ" ]; then
+    warn "没能从 /api/ping 读到认证状态（容器可能没起来，或 APP_PORT=${APP_PORT} 不通）。"
+    echo "    手动确认：docker compose exec app env | grep USER_AUTH"
+  elif [ "$AUTHREQ" = "true" ]; then
     ok "用户认证已生效（/api/ping authRequired=true）"
   else
-    warn "USER_AUTH=1，但 /api/ping 返回 authRequired=${AUTHREQ:-未知} —— 变量可能没进容器。"
-    echo "    检查：docker compose exec app env | grep USER_AUTH"
-    echo "    若为空，说明 docker-compose.yml 的 environment 里缺 USER_AUTH 条目（本仓库已补齐，请更新代码）"
+    # 走到这里说明容器里认证是关的。只有「本来想开」才算问题，避免无谓告警。
+    if [ "$CHK_USER_AUTH" = "1" ] || [ "$USER_AUTH" = "1" ]; then
+      warn "认证未开启（/api/ping authRequired=false），但你要开认证（.env 里是 \"${CHK_USER_AUTH}\"）。"
+      echo "    最常见原因：docker-compose.yml 的 environment 里缺 USER_AUTH 条目（写了也传不进容器）。"
+      echo "    排查：docker compose exec app env | grep USER_AUTH   # 空 = 没进容器"
+      echo "    改法：编辑 ${ENV_FILE} 写入 USER_AUTH=1 与 USER_AUTH_PROVIDER=ztocc，再 ./deploy.sh --config-only"
+    else
+      info "用户认证未开启（authRequired=false），对话接口匿名可调 —— 与 .env 一致"
+    fi
   fi
+else
+  # 内网最小化镜像常常没装 curl，不能就这么静默跳过 —— 这恰恰是最需要诊断的时候
+  info "无 curl，跳过认证状态自检。请手动确认："
+  echo "    docker compose exec app env | grep USER_AUTH"
+  echo "    期望看到 USER_AUTH=1 与 USER_AUTH_PROVIDER=ztocc（若已开启认证）"
 fi
 
 # ---------- 8. 收尾 ----------
