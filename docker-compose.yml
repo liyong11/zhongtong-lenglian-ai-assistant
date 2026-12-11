@@ -72,7 +72,11 @@ services:
       # 要内网其他机器直连，把 ADMIN_BIND 改成具体内网网卡 IP（如 10.0.1.20），切勿用 0.0.0.0
       - "${ADMIN_BIND:-127.0.0.1}:${ADMIN_PORT:-8788}:8788"
     volumes:
-      - ./data:/data
+      # :z 让 Docker 自动给宿主机目录打 SELinux 标签。
+      # CentOS / RHEL 默认 SELinux=enforcing，不加这个容器内 node 用户(uid 1000)
+      # 写 /data 会被拒（EACCES: permission denied），表现是容器起来就退出。
+      # 非 SELinux 系统（Ubuntu / macOS Docker Desktop）上 :z 是空操作，无副作用。
+      - ./data:/data:z
     logging:
       driver: json-file
       options:

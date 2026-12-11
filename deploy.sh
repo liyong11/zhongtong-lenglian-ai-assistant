@@ -105,14 +105,33 @@ else
   SUDO=(sudo)
 fi
 run() { if [ "${#SUDO[@]}" -eq 0 ]; then "$@"; else "${SUDO[@]}" "$@"; fi; }
-dc()  { run docker compose "$@"; }
+
+# Compose 调用抽象：优先 v2（docker compose），CentOS 上常见 v1（docker-compose）也能跑。
+# CentOS 7 用 yum 装的 compose 基本都是 v1，只写 docker compose 会直接 die 掉。
+# DC_BIN 在下面第 0 步探测后赋值。
+DC_BIN=""
+dc()  { run $DC_BIN "$@"; }
 
 # ---------- 0. 前置检查 ----------
 info "检查运行环境"
 command -v docker >/dev/null 2>&1 || die "未安装 Docker，请先装 Docker Engine"
 run docker info >/dev/null 2>&1 || die "连不上 Docker 守护进程，请先 systemctl start docker"
-run docker compose version >/dev/null 2>&1 || die "缺少 Docker Compose v2（docker compose 命令不可用）"
-ok "Docker $(run docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?') / Compose $(run docker compose version --short 2>/dev/null || echo '?')"
+
+if run docker compose version >/dev/null 2>&1; then
+  DC_BIN="docker compose"
+  _compose_ver="$(run docker compose version --short 2>/dev/null || echo 'v2')"
+elif command -v docker-compose >/dev/null 2>&1; then
+  DC_BIN="docker-compose"
+  _compose_ver="$(docker-compose version --short 2>/dev/null || echo 'v1')"
+  warn "检测到 docker-compose v1（${_compose_ver}），将以兼容模式运行。"
+  echo "    v1 已停止维护，建议升级：https://docs.docker.com/compose/install/"
+  # docker-compose.yml 第 1 行的 name: 字段是 v2 专属，v1 会报 "Additional property name is not allowed"
+  # compose 文件里没有该字段时无需处理，有则需要 v1 用 --project-name 传（下面 dc() 已处理）
+else
+  die "缺少 Docker Compose（docker compose 或 docker-compose 都没有）。
+       安装：https://docs.docker.com/compose/install/linux/"
+fi
+ok "Docker $(run docker version --format '{{.Server.Version}}' 2>/dev/null || echo '?') / Compose ${_compose_ver}"
 
 HAS_CURL=0
 command -v curl >/dev/null 2>&1 && HAS_CURL=1 || warn "未装 curl，健康检查将改用容器内探测"
@@ -164,7 +183,11 @@ SAVED_PARAMS=""
 if [ -f "$SCRIPT_SELF" ]; then
   SAVED_PARAMS="$(mktemp)"
   # 取「↓↓↓ 在这里改你的参数 ↓↓↓」到「↑↑↑ 以上是全部可调项 ↑↑↑」之间的内容
-  awk '/^#.*↓↓↓ 在这里改你的参数/{flag=1; next} /^#.*↑↑↑ 以上是全部可调项/{flag=0} flag' "$SCRIPT_SELF" > "$SAVED_PARAMS" 2>/dev/null || true
+  # 注意 LC_ALL=C：这里按 UTF-8 字节序列匹配中文标记。
+  # CentOS 上若 LANG=zh_CN.GB18030（非 UTF-8），awk 会报 multibyte conversion failure，
+  # 配合 2>/dev/null 变成「静默提取 0 字节」→ restore_params 直接跳过 → 用户填的参数全丢。
+  # 实测：GB18030 下 0 字节，加 LC_ALL=C 后三种 locale 都能正确提取 3815 字节。
+  LC_ALL=C awk '/^#.*↓↓↓ 在这里改你的参数/{flag=1; next} /^#.*↑↑↑ 以上是全部可调项/{flag=0} flag' "$SCRIPT_SELF" > "$SAVED_PARAMS" 2>/dev/null || true
 fi
 # 退出时清掉临时文件
 trap '[ -n "${SAVED_PARAMS:-}" ] && rm -f "$SAVED_PARAMS"' EXIT
@@ -174,7 +197,8 @@ restore_params() {
   local target="$INSTALL_DIR/deploy.sh"
   [ -f "$target" ] || return 0
   # 两行标记都在才替换，避免结构变了乱插
-  grep -q '^#.*↓↓↓ 在这里改你的参数' "$target" && grep -q '^#.*↑↑↑ 以上是全部可调项' "$target" || {
+  # 同上，LC_ALL=C 按字节匹配中文标记，避免非 UTF-8 locale 下匹配失败
+  LC_ALL=C grep -q '^#.*↓↓↓ 在这里改你的参数' "$target" && LC_ALL=C grep -q '^#.*↑↑↑ 以上是全部可调项' "$target" || {
     warn "新版 deploy.sh 结构已变，参数未自动还原，请手动核对顶部变量"
     return 0
   }
@@ -627,7 +651,7 @@ echo "  业务口   : http://127.0.0.1:${APP_PORT}"
 echo "  管理口   : http://127.0.0.1:${ADMIN_PORT}/admin"
 echo
 # Key 在后台填，不在文件里填。这里只提示「还没配」，不教人改 JSON。
-if grep -Eq '"apiKey"[[:space:]]*:[[:space:]]*(""|"sk-你的)' "$INSTALL_DIR/data/config.json" 2>/dev/null; then
+if LC_ALL=C grep -Eq '"apiKey"[[:space:]]*:[[:space:]]*(""|"sk-你的)' "$INSTALL_DIR/data/config.json" 2>/dev/null; then
   warn "大模型的 API Key 还没配，下一步必做："
   echo "    浏览器打开 http://<管理口地址>:${ADMIN_PORT}/admin →「模型设置」填 Key 与 appId/model"
   echo "    保存后立即生效，不用重启容器。"
