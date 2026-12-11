@@ -592,6 +592,11 @@ if [ "$HAS_CURL" = "1" ]; then
     echo "    手动确认：docker compose exec app env | grep USER_AUTH"
   elif [ "$AUTHREQ" = "true" ]; then
     ok "用户认证已生效（/api/ping authRequired=true）"
+    # 反向意图：.env 里是 1，但顶部填了 0 —— 用户可能想关认证。
+    # 不提示的话，他会看到绿色的「已生效」以为关成功了，实际还开着。
+    if [ "$CHK_USER_AUTH" = "1" ] && [ "$USER_AUTH" = "0" ]; then
+      info "注意：容器里认证是开启的（.env 里 USER_AUTH=1）。若你想关掉，直接编辑 ${ENV_FILE} 改成 0 —— 顶部参数对已存在的 .env 不生效。"
+    fi
   else
     # 走到这里说明容器里认证是关的。只有「本来想开」才算问题，避免无谓告警。
     if [ "$CHK_USER_AUTH" = "1" ] || [ "$USER_AUTH" = "1" ]; then
@@ -600,7 +605,7 @@ if [ "$HAS_CURL" = "1" ]; then
       echo "    排查：docker compose exec app env | grep USER_AUTH   # 空 = 没进容器"
       echo "    改法：编辑 ${ENV_FILE} 写入 USER_AUTH=1 与 USER_AUTH_PROVIDER=ztocc，再 ./deploy.sh --config-only"
     else
-      info "用户认证未开启（authRequired=false），对话接口匿名可调 —— 与 .env 一致"
+      info "用户认证未开启（authRequired=false），对话接口匿名可调 —— .env 里未配置 USER_AUTH（或为 0）"
     fi
   fi
 else
