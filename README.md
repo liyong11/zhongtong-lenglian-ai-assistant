@@ -524,7 +524,7 @@ USER_AUTH=1
 USER_AUTH_PROVIDER=ztocc
 ```
 
-鲸天登录令牌存在 `localStorage.MICRO_APP_MAIN_TOKEN_KEY`（cookie 里的 `token` 优先）。服务端拿它 POST 到 `https://gateway.ztocc.com//uas/user/queryDetailInfo`，带 `authtoken` 和裸 `Authorization` 头（**没有 Bearer 前缀**）。
+鲸天登录令牌存在 `localStorage.MICRO_APP_MAIN_TOKEN_KEY`（cookie 里的 `token` 优先）。服务端拿它 POST 到 `https://gateway.ztocc.com/uas/user/queryDetailInfo`，带 `authtoken` 和裸 `Authorization` 头（**没有 Bearer 前缀**）。
 
 **判定方式**：网关对有效令牌返回 **HTTP 200**、无效令牌返回 **401/403**，服务端只看状态码。该接口业务体是加密的，明文请求会拿到空 body——这是正常的，**不影响身份判定**，不要因为 body 为空就当成令牌失效。
 
@@ -602,6 +602,10 @@ USER_AUTH_CACHE_SEC=300
 - 令牌只存在 iframe 内存，页面刷新后需宿主重新调用 `setToken`。
 - 校验接口不可达或超时一律不放行（fail-closed）；恢复后自动可用。成功结果按令牌缓存 `USER_AUTH_CACHE_SEC` 秒，避免每条 SSE 都打业务系统接口。
 - 不配 `USER_AUTH` 时行为完全不变，适合本地/内网调试。
+
+> ⚠️ **管理后台例外**：`GET /api/sidebar` 对**持管理凭据**（`X-Admin-Token` 或钉钉会话）的请求放行，不受 `USER_AUTH` 约束。这是必须的——后台页面拿不到业务系统令牌，若一并拦截则后台读不到配置（空数据），而 `POST /api/sidebar` 走的是管理鉴权、能够通过，于是「看不到数据却能保存」，管理员点一下「保存」就把值班表/下载/FAQ/人员全部清空。**注意 `ADMIN_NO_AUTH=1` 不构成管理凭据**，否则开它等于把 `USER_AUTH` 一起关掉。
+>
+> 开启认证前请先备份：`cp data/sidebar.json data/sidebar.json.bak.$(date +%F)`
 
 ---
 
@@ -785,7 +789,7 @@ https://你的域名/api/auth/dingtalk/callback
 | `USER_AUTH_VERIFY_URL` | 空 | 通用模式的令牌校验接口。`USER_AUTH=1` 时若此项为空且 `USER_AUTH_PROVIDER` 不是 `ztocc`，**服务拒绝启动** |
 | `USER_AUTH_QUERY_PARAM` | `token` | 通用模式：令牌的查询参数名 |
 | `USER_AUTH_TIMEOUT_MS` | `3000` | 校验接口超时（毫秒）。超时按失败处理（fail-closed） |
-| `USER_AUTH_CACHE_SEC` | `300` | 令牌校验结果缓存秒数，`0` = 不缓存。避免每条 SSE 都打业务系统接口 |
+| `USER_AUTH_CACHE_SEC` | `300` | 令牌校验结果缓存秒数，`0` = 不缓存。避免每条 SSE 都打业务系统接口。⚠️ 缓存只按「成功/失败」布尔值写，**不区分「令牌真的无效」与「网关 5xx 抖动」**——网关返 502 时该令牌会被判无效并锁 5 分钟，期间网关已恢复也仍 401。首次上线观察期建议设 `0` |
 
 > 以上参数全部可在 `.env` 调整，改完 `docker compose up -d` 生效，**不需要改代码、不需要重新 build**。
 

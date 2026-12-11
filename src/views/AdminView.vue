@@ -103,7 +103,9 @@ async function load() {
   loading.value = true
   locked.value = false
   try {
-    const side = await fetch(apiUrl('/api/sidebar')).then(response => response.json())
+    // 走 request() 而不是裸 fetch：开启 USER_AUTH 后 /api/sidebar 要求管理身份，
+    // 裸 fetch 不带 X-Admin-Token 会 401 → 配置读成空 → 点保存就把业务数据覆盖没了。
+    const side = await request('/api/sidebar')
     if (side.success) applySidebar(side.config)
     const data = await request('/api/admin/settings')
     Object.assign(settings, data.settings)

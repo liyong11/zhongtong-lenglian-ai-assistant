@@ -72,7 +72,7 @@ const USER_AUTH_CACHE_SEC = envNum('USER_AUTH_CACHE_SEC', 300, 0);
 const USER_AUTH_QUERY_PARAM = String(process.env.USER_AUTH_QUERY_PARAM || 'token');
 // 预设协议：ztocc = 鲸天/中通冷链网关（裸 token + authtoken/Authorization 双头 + POST body）
 const USER_AUTH_PROVIDER = String(process.env.USER_AUTH_PROVIDER || '').toLowerCase();
-const ZTOCC_VERIFY_URL = 'https://gateway.ztocc.com//uas/user/queryDetailInfo';
+const ZTOCC_VERIFY_URL = 'https://gateway.ztocc.com/uas/user/queryDetailInfo';
 const ZTOCC_PLATFORM_CODE = 'ZTOCC_PLAFROM';
 const userAuthCache = new Map(); // token 的 sha256 -> { ok, user, expires }
 
@@ -401,6 +401,21 @@ function isAdmin(req) {
   }
   // 既无令牌也无钉钉配置 → 维持旧的本地开放行为
   return !ADMIN_TOKEN && !dingtalkReady(loadConfig());
+}
+
+// 「这个请求是否带着管理端凭据」——只认真正出示过的凭据，不认 ADMIN_NO_AUTH 的放行。
+// 用于 GET /api/sidebar 豁免 USER_AUTH：后台页面必须能读到配置，
+// 否则读空 → 点保存就把业务数据覆盖没了。ADMIN_NO_AUTH 不能参与判断，
+// 否则开它等于把 USER_AUTH 一起关掉，匿名就能拿值班表。
+function hasAdminCredential(req) {
+  if (ADMIN_TOKEN) {
+    const supplied = Buffer.from(String(req.headers['x-admin-token'] || ''));
+    const expected = Buffer.from(ADMIN_TOKEN);
+    if (supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected)) return true;
+  }
+  // 钉钉会话登录的后台管理员
+  if (sessionUser(req)) return true;
+  return false;
 }
 
 function requireAdmin(req, res) {
@@ -1247,8 +1262,13 @@ async function handleRequest(req, res) {
 
   // ---------- 侧边栏配置中台 ----------
   if (req.method === 'GET' && req.url.split('?')[0] === '/api/sidebar') {
-    // 开启用户认证后，业务数据（值班表/下载链接/FAQ）也必须登录才能拿
-    if (USER_AUTH) {
+    // 开启用户认证后，业务数据（值班表/下载链接/FAQ）也必须登录才能拿。
+    // 但管理后台必须豁免：后台用的是另一套鉴权（X-Admin-Token / 钉钉会话 / 管理端口），
+    // 它拿不到业务系统令牌。若这里不放行，后台会读不到数据 —— 而 POST 走的是
+    // requireAdmin（另一套鉴权，能通过），于是出现「看不到数据却能保存」，
+    // 管理员点一下保存就把值班表/下载/FAQ/人员全清空。
+    // 注意不能直接用 isAdmin()：ADMIN_NO_AUTH=1 时它恒为 true，会把 USER_AUTH 整个架空。
+    if (USER_AUTH && !hasAdminCredential(req)) {
       const auth = await verifyUserToken(req);
       if (!auth.ok) { send(res, 401, { success: false, error: auth.error }); return; }
     }

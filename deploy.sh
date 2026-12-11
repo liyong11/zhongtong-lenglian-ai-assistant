@@ -368,8 +368,13 @@ fi
 # 参数校验读的是 .env 的实际内容，不是脚本变量 ——
 # 这样 --config-only / --upgrade 拿你手改的 .env 也能被正确拦住。
 _env_get() {
+  # 末尾的 || true 不能省：脚本开头是 set -euo pipefail，
+  # 而 .env 里缺某个键时 grep 返回 1 → pipefail 判整条管道失败 → set -e 直接终止脚本。
+  # 后果是「用旧版脚本部署过的服务器换新脚本更新」时，脚本跑到第一个缺失的键就静默退出
+  # （无任何 [失败] 提示），代码没更新、容器没重建，运维还以为是跑完了。
+  # 缺键按空值处理才是正确语义：调用方本来就对空串做了判断。
   grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | tr -d '\r' \
-    | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"
+    | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" || true
 }
 CHK_NO_AUTH="$(_env_get ADMIN_NO_AUTH)"
 CHK_TOKEN="$(_env_get ADMIN_TOKEN)"
@@ -379,6 +384,30 @@ CHK_DT_CORP="$(_env_get DINGTALK_CORP_ID)"
 CHK_USER_AUTH="$(_env_get USER_AUTH)"
 CHK_UA_PROVIDER="$(_env_get USER_AUTH_PROVIDER)"
 CHK_UA_URL="$(_env_get USER_AUTH_VERIFY_URL)"
+
+# ---------- 顶部参数 vs .env 漂移检测 ----------
+# .env 已存在时脚本一行都不改它（这是对的：防止把运维手改的限流/令牌/域名静默冲回默认）。
+# 但这意味着「在脚本顶部改的参数」会被静默丢弃 —— 用户以为开了 USER_AUTH，容器里其实还是旧值，
+# 服务端不报错、日志不告警、脚本也不提示，最后就是「以为有鉴权，实际匿名可调」。
+# 所以这里逐项比对，不一致就显式告警，避免安全开关静默失效。
+if [ "$WRITE_ENV" = "0" ]; then
+  _drift=0
+  for _k in USER_AUTH USER_AUTH_PROVIDER USER_AUTH_VERIFY_URL USER_AUTH_QUERY_PARAM \
+            USER_AUTH_TIMEOUT_MS USER_AUTH_CACHE_SEC VITE_BASE; do
+    eval "_top=\"\${${_k}-}\""          # set -u 下，未定义的变量取空而不是报错
+    _envv="$(_env_get "$_k")"
+    # 顶部留空 = 没打算改，不参与比对（否则老 .env 会刷一屏无意义告警）
+    if [ -n "$_top" ] && [ "$_top" != "$_envv" ]; then
+      warn "顶部 $_k=\"$_top\" 不会生效（.env 里是 \"$_envv\"）"
+      _drift=1
+    fi
+  done
+  if [ "$_drift" = "1" ]; then
+    echo "    原因：.env 已存在时脚本不改动它（避免冲掉你手改的配置），顶部参数只在首次生成 .env 时用。"
+    echo "    改法：直接编辑 ${ENV_FILE}，然后执行  ./deploy.sh --config-only"
+  fi
+  unset _drift _k _top _envv
+fi
 
 # 提前拦住必然启动失败的组合
 if [ "$CHK_NO_AUTH" != "1" ] && [ -z "$CHK_TOKEN" ] \
