@@ -42,6 +42,15 @@ DINGTALK_APP_KEY=""
 DINGTALK_APP_SECRET=""
 DINGTALK_CORP_ID=""
 
+# 用户令牌认证：1 = 对话接口只接受业务系统登录令牌（/api/chat、/api/sidebar 都要令牌）
+# 默认 0 保持匿名可调。开启前必须配好下面两项之一，否则服务会拒绝启动。
+USER_AUTH="0"
+# 预设协议：ztocc = 鲸天系统网关（校验地址可留空，走内置 gateway.ztocc.com）
+USER_AUTH_PROVIDER=""                        # 例：ztocc
+USER_AUTH_VERIFY_URL=""                      # 通用模式的令牌校验接口，ztocc 可留空
+USER_AUTH_QUERY_PARAM="token"                # 通用模式：令牌查询参数名
+USER_AUTH_TIMEOUT_MS="3000"                  # 校验接口超时（毫秒）
+USER_AUTH_CACHE_SEC="300"                    # 校验结果缓存秒数，0 = 不缓存
 CHAT_RATE_WINDOW="60"                        # 限流窗口（秒）
 CHAT_RATE_LIMIT="120"                        # 每窗口每 IP 上限，0 = 不限
 CHAT_RATE_EXEMPT=""                          # 豁免 IP/CIDR，例：1.2.3.4,10.0.0.0/8
@@ -61,6 +70,7 @@ TRUST_PROXY="127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 
 NPM_REGISTRY="https://registry.npmmirror.com"
 NODE_IMAGE="docker.m.daocloud.io/library/node:22-alpine"
+VITE_BASE=""                                 # 子路径部署时填（如 ai），留空=根路径；改了要 --no-cache 重建
 # ============================================================================
 #                         ↑↑↑ 以上是全部可调项 ↑↑↑
 # ============================================================================
@@ -168,12 +178,37 @@ restore_params() {
     warn "新版 deploy.sh 结构已变，参数未自动还原，请手动核对顶部变量"
     return 0
   }
+  # 只覆盖「旧参数区里也有的同名变量」，新脚本新增的参数保留新默认值。
+  # 之前的做法是把旧参数区整段塞进去，导致新版本新增的变量（如 USER_AUTH 系列）
+  # 在新脚本里彻底消失 —— 配合 set -u，heredoc 引用时会直接 unbound variable。
   awk -v pfile="$SAVED_PARAMS" '
-    /^#.*↓↓↓ 在这里改你的参数/ { print; while ((getline line < pfile) > 0) print line; skip=1; next }
-    /^#.*↑↑↑ 以上是全部可调项/ { skip=0 }
-    !skip { print }
+    BEGIN {
+      n = 0
+      while ((getline line < pfile) > 0) {
+        if (line ~ /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*=/) {
+          k = line
+          sub(/=.*/, "", k)
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+          keys[k] = line
+          n++
+        }
+      }
+      close(pfile)
+    }
+    # 命中旧参数里存在的变量名 → 用旧值覆盖。
+    # 注意只认「VAR="带引号的字面量"」这种顶部参数写法：heredoc 里的 VAR=$VAR 不能碰，
+    # 否则会把模板占位符替换成字面量，生成的 .env 直接写死。
+    /^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*="/ {
+      k = $0
+      sub(/=.*/, "", k)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", k)
+      if (k in keys) { print keys[k]; next }
+      print
+      next
+    }
+    { print }
   ' "$target" > "$target.new" && mv "$target.new" "$target" && chmod +x "$target"
-  ok "已把你填的参数还原到 $INSTALL_DIR/deploy.sh"
+  ok "已把你填的参数还原到 $INSTALL_DIR/deploy.sh（新版新增的变量采用其默认值）"
 }
 
 if [ ! -f "$INSTALL_DIR/docker-compose.yml" ]; then
@@ -253,6 +288,16 @@ else
 fi
 
 if [ "$WRITE_ENV" = "1" ]; then
+  # 新版脚本加了参数（如 USER_AUTH 系列），而 --reset/更新时 restore_params 会把「用户旧脚本的
+  # 参数区」整段搬过来 —— 旧脚本里没有这些变量，heredoc 里引用就撞上 set -u 报 unbound variable。
+  # 统一在这里兜底给默认值，新增参数不用再逐处判空。
+  : "${USER_AUTH:=0}"
+  : "${USER_AUTH_PROVIDER:=}"
+  : "${USER_AUTH_VERIFY_URL:=}"
+  : "${USER_AUTH_QUERY_PARAM:=token}"
+  : "${USER_AUTH_TIMEOUT_MS:=3000}"
+  : "${USER_AUTH_CACHE_SEC:=300}"
+  : "${VITE_BASE:=}"
   if [ -f "$ENV_FILE" ]; then
     _bak="$ENV_FILE.bak.$(date +%Y%m%d%H%M%S)"
     cp "$ENV_FILE" "$_bak"
@@ -289,6 +334,13 @@ DINGTALK_APP_KEY=$DINGTALK_APP_KEY
 DINGTALK_APP_SECRET=$DINGTALK_APP_SECRET
 DINGTALK_CORP_ID=$DINGTALK_CORP_ID
 
+USER_AUTH=$USER_AUTH
+USER_AUTH_PROVIDER=$USER_AUTH_PROVIDER
+USER_AUTH_VERIFY_URL=$USER_AUTH_VERIFY_URL
+USER_AUTH_QUERY_PARAM=$USER_AUTH_QUERY_PARAM
+USER_AUTH_TIMEOUT_MS=$USER_AUTH_TIMEOUT_MS
+USER_AUTH_CACHE_SEC=$USER_AUTH_CACHE_SEC
+
 CHAT_RATE_WINDOW=$CHAT_RATE_WINDOW
 CHAT_RATE_LIMIT=$CHAT_RATE_LIMIT
 CHAT_RATE_EXEMPT=$CHAT_RATE_EXEMPT
@@ -307,6 +359,7 @@ ACCESS_LOG_SKIP_PING=$ACCESS_LOG_SKIP_PING
 
 NPM_REGISTRY=$NPM_REGISTRY
 NODE_IMAGE=$NODE_IMAGE
+VITE_BASE=$VITE_BASE
 EOF
   chmod 600 "$ENV_FILE"
   ok ".env 已写入（600）"
@@ -323,12 +376,31 @@ CHK_TOKEN="$(_env_get ADMIN_TOKEN)"
 CHK_DT_KEY="$(_env_get DINGTALK_APP_KEY)"
 CHK_DT_SEC="$(_env_get DINGTALK_APP_SECRET)"
 CHK_DT_CORP="$(_env_get DINGTALK_CORP_ID)"
+CHK_USER_AUTH="$(_env_get USER_AUTH)"
+CHK_UA_PROVIDER="$(_env_get USER_AUTH_PROVIDER)"
+CHK_UA_URL="$(_env_get USER_AUTH_VERIFY_URL)"
 
 # 提前拦住必然启动失败的组合
 if [ "$CHK_NO_AUTH" != "1" ] && [ -z "$CHK_TOKEN" ] \
    && { [ -z "$CHK_DT_KEY" ] || [ -z "$CHK_DT_SEC" ] || [ -z "$CHK_DT_CORP" ]; }; then
   die "ADMIN_NO_AUTH 不是 1，但 ADMIN_TOKEN 和钉钉凭据都不完整，服务会拒绝启动。
        要免鉴权 → .env 里 ADMIN_NO_AUTH=1；要令牌 → 填 ADMIN_TOKEN。"
+fi
+
+# USER_AUTH=1 却没有校验地址（且不是 ztocc 预设）→ 服务同样会 exit(1)
+if [ "$CHK_USER_AUTH" = "1" ]; then
+  if [ -z "$CHK_UA_URL" ] && [ "$CHK_UA_PROVIDER" != "ztocc" ]; then
+    die "USER_AUTH=1 但没配 USER_AUTH_VERIFY_URL（且 USER_AUTH_PROVIDER 不是 ztocc），服务会拒绝启动。
+       接鲸天 → .env 里 USER_AUTH_PROVIDER=ztocc；
+       接其他系统 → 填 USER_AUTH_VERIFY_URL；
+       不接认证 → USER_AUTH=0。"
+  fi
+  # compose 用的是显式 environment 清单，变量没列进去就传不进容器 —— 这里必须提醒
+  if ! grep -q "USER_AUTH:" "$INSTALL_DIR/docker-compose.yml" 2>/dev/null; then
+    die "docker-compose.yml 里没有 USER_AUTH 的 environment 条目，
+       .env 里写了 USER_AUTH=$CHK_USER_AUTH 也传不进容器（会被静默忽略，认证形同未开）。
+       请用仓库最新版 docker-compose.yml（至少含 USER_AUTH ~ USER_AUTH_CACHE_SEC 六行）。"
+  fi
 fi
 
 # ---------- 3. 初始化 data ----------
@@ -354,6 +426,18 @@ case "$MODE" in
   *)             [ "${CODE_UPDATED:-0}" = "1" ] && NEED_BUILD=1
                  [ -z "$(run docker images -q zto-ai-assistant:latest 2>/dev/null)" ] && NEED_BUILD=1 ;;
 esac
+
+# VITE_BASE 是构建期参数（build arg），不走 UP -d 生效。改了它却没触发构建 = 页面路径不更新，
+# 而且前端会在错误的前缀下请求资源，表现为白屏/404，很难联想到是"没重建镜像"。
+if [ "$NEED_BUILD" = "0" ] && [ -n "$(_env_get VITE_BASE)" ]; then
+  _img_base="$(run docker image inspect zto-ai-assistant:latest \
+               --format '{{index .Config.Labels "vite.base"}}' 2>/dev/null || true)"
+  if [ "$_img_base" != "$(_env_get VITE_BASE)" ]; then
+    warn "VITE_BASE=$(_env_get VITE_BASE)，但当前镜像不是按这个值构建的（或无法确认）。"
+    echo "    它是构建期参数，必须重建镜像才生效："
+    echo "      sudo ./deploy.sh --upgrade        或  docker compose build --no-cache && docker compose up -d"
+  fi
+fi
 
 # --reset 前自动备份 data 与 .env：这一步会删容器删镜像，留个后手不亏
 if [ "$MODE" = "reset" ] && [ -d "$INSTALL_DIR/data" ]; then
@@ -423,7 +507,7 @@ dc ps || true
 # ---------- 6. 参数回显 ----------
 echo
 info "生效参数（取自启动日志）"
-dc logs app 2>&1 | grep -E "限流|可信反代|SSE|体积|后台会话|监听|鉴权|对外域名|外部协议" | sed 's/^/    /' || true
+dc logs app 2>&1 | grep -E "限流|可信反代|SSE|体积|后台会话|监听|鉴权|对外域名|外部协议|用户认证" | sed 's/^/    /' || true
 
 # 钉钉登录 + 没配 PUBLIC_SCHEME → 回调地址可能按 http 推导，钉钉会报 redirect_uri 不匹配
 # 判断读 .env 实际值：--config-only / --upgrade 时脚本变量不一定等于 .env 内容
@@ -450,6 +534,21 @@ if [ "$HAS_CURL" = "1" ]; then
   if [ "$ADM" = "200" ]; then ok "管理口 /admin → 200（可访问）"; else warn "管理口 /admin → ${ADM}（期望 200，检查 ADMIN_BIND 与防火墙）"; fi
 else
   info "无 curl，跳过 HTTP 验证"
+fi
+
+# ---------- 7b. 验证 USER_AUTH 真的进了容器 ----------
+# compose 用显式 environment 清单，最容易出的错是「.env 写了但没列进 compose」，
+# 表现为 /api/ping 的 authRequired 一直是 false，而日志里看不出任何异常。
+if [ "$CHK_USER_AUTH" = "1" ] && [ "$HAS_CURL" = "1" ]; then
+  AUTHREQ=$(curl -s --max-time 3 "http://127.0.0.1:${APP_PORT}/api/ping" 2>/dev/null \
+            | grep -o '"authRequired":[a-z]*' | cut -d: -f2) || true
+  if [ "$AUTHREQ" = "true" ]; then
+    ok "用户认证已生效（/api/ping authRequired=true）"
+  else
+    warn "USER_AUTH=1，但 /api/ping 返回 authRequired=${AUTHREQ:-未知} —— 变量可能没进容器。"
+    echo "    检查：docker compose exec app env | grep USER_AUTH"
+    echo "    若为空，说明 docker-compose.yml 的 environment 里缺 USER_AUTH 条目（本仓库已补齐，请更新代码）"
+  fi
 fi
 
 # ---------- 8. 收尾 ----------

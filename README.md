@@ -127,6 +127,10 @@ cd /opt/zto-ai-assistant && sudo docker compose up -d
 # 或　sudo ./deploy.sh --config-only   （等价，且同样不动 .env 内容）
 ```
 
+> ⚠️ **`.env` 写了不等于容器读得到。** `docker-compose.yml` 用的是显式 `environment:` 清单，只有清单里列出的变量才会注入容器。新增一个变量时必须**同时**改两处：`.env`（填值）+ `docker-compose.yml`（加一行透传）。漏了后者，值会被静默丢弃 —— 不报错、不警告，只是不生效。
+>
+> 验证：`docker compose exec app env | grep 变量名`。
+
 想改回默认值重来一遍？这才用 `--reset`。它会先 `tar` 备份 `data/` 与 `.env`。
 
 常用模式：
@@ -542,11 +546,17 @@ USER_AUTH_PROVIDER=ztocc
 
 #### 备选：同域反代部署（本项目未采用，供参考）
 
-若气泡没有独立域名、而是挂在宿主域名子路径（如 `jt.ztocc.com/ai/`）下，iframe 与宿主同源，气泡会直接读宿主 localStorage（`tryReadParentToken`），同样无需 `setToken`。构建方式：
+若气泡没有独立域名、而是挂在宿主域名子路径（如 `jt.ztocc.com/ai/`）下，iframe 与宿主同源，气泡会直接读宿主 localStorage（`tryReadParentToken`），同样无需 `setToken`。
 
-```bash
-VITE_BASE=ai pnpm build     # 不带前导斜杠；写 /ai/ 会被 Git Bash 改写成 Windows 绝对路径
-```
+构建时指定子路径（**不带前导斜杠**，写 `/ai/` 会被 Git Bash 改写成 Windows 绝对路径）：
+
+| 部署方式 | 怎么设 |
+| --- | --- |
+| 本地 / 手工 `pnpm build` | `VITE_BASE=ai pnpm build` |
+| Docker Compose | `.env` 里加 `VITE_BASE=ai`，再 `docker compose build --no-cache && docker compose up -d` |
+| 裸 `docker build` | `docker build --build-arg VITE_BASE=ai -t zto-ai-assistant .` |
+
+> Docker 下**必须走 build arg**（已在 `Dockerfile` 与 `docker-compose.yml` 里声明）。直接改 `.env` 里其他变量不会触发前端重新构建 —— `VITE_BASE` 是构建期注入的，改完要 `--no-cache` 重建。
 
 产物资源与 API 路径自动带上 `/ai/` 前缀。nginx 只需一段：
 
@@ -555,9 +565,9 @@ location /ai/ {
     proxy_pass http://127.0.0.1:8787/;   # 末尾斜杠必须带：剥掉 /ai/ 前缀再转发
     proxy_http_version 1.1;
     proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-Proto $scheme;
-    proxy_buffering off;                  # SSE 必须关缓冲
-    proxy_read_timeout 300s;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    # SSE 无需额外配置：服务端已返回 X-Accel-Buffering: no + 15s 心跳
 }
 ```
 
@@ -770,8 +780,28 @@ https://你的域名/api/auth/dingtalk/callback
 | `MAX_IMAGE_MB` | `8` | 图片代理 `/api/imgproxy` 单张上限（MB） |
 | `ADMIN_SESSION_TTL_HOURS` | `168` | 后台登录态有效期（小时），默认 7 天 |
 | `TRUST_PROXY` | 本机 + RFC1918 | 可信反代网段，见上文说明 |
+| `USER_AUTH` | `0` | `1` = 对话接口要求业务系统登录令牌。开启后 `/api/chat`、`/api/chat/stream`、`/api/sidebar` 都需令牌，`/api/ping` 保持匿名。详见[接入业务系统用户登录](#6-接入业务系统用户登录跨域名场景) |
+| `USER_AUTH_PROVIDER` | 空 | 预设协议。填 `ztocc` 接鲸天网关（校验地址可留空，走内置 `gateway.ztocc.com`） |
+| `USER_AUTH_VERIFY_URL` | 空 | 通用模式的令牌校验接口。`USER_AUTH=1` 时若此项为空且 `USER_AUTH_PROVIDER` 不是 `ztocc`，**服务拒绝启动** |
+| `USER_AUTH_QUERY_PARAM` | `token` | 通用模式：令牌的查询参数名 |
+| `USER_AUTH_TIMEOUT_MS` | `3000` | 校验接口超时（毫秒）。超时按失败处理（fail-closed） |
+| `USER_AUTH_CACHE_SEC` | `300` | 令牌校验结果缓存秒数，`0` = 不缓存。避免每条 SSE 都打业务系统接口 |
 
 > 以上参数全部可在 `.env` 调整，改完 `docker compose up -d` 生效，**不需要改代码、不需要重新 build**。
+
+> ⚠️ **前提是 `docker-compose.yml` 的 `environment:` 里已经有这一项。** 本项目用的是**显式变量清单**（不是 `env_file`），compose 只把清单里列出的变量注入容器。`.env` 里写了、清单里没有 → **静默丢弃，容器里读不到，且日志无任何报错**。
+>
+> 历史上就踩过这个坑：`USER_AUTH` 系列最初只加进了 `server.js` 和 `.env.example`，没同步到 compose，结果 `.env` 里设 `USER_AUTH=1` 后 `/api/ping` 的 `authRequired` 永远是 `false`，认证形同未开。现已补齐。
+>
+> **自查命令**（改完任何新变量都建议跑一遍）：
+>
+> ```bash
+> docker compose exec app env | grep USER_AUTH
+> # 有输出 → 变量已进容器
+> # 无输出 → 去 docker-compose.yml 的 environment: 补一行
+> ```
+>
+> 或者看 `/api/ping`：`USER_AUTH=1` 生效时 `"authRequired":true`。
 
 ## 安全说明
 

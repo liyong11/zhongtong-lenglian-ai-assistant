@@ -7,6 +7,8 @@ services:
       args:
         NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmmirror.com}
         NODE_IMAGE: ${NODE_IMAGE:-docker.m.daocloud.io/library/node:22-alpine}
+        # 部署在域名子路径时填（如 ai，对应 nginx 的 location /ai/），留空=根路径
+        VITE_BASE: ${VITE_BASE:-}
     image: zto-ai-assistant:latest
     container_name: zto-ai-assistant
     restart: unless-stopped
@@ -53,6 +55,16 @@ services:
       DINGTALK_APP_KEY: ${DINGTALK_APP_KEY:-}
       DINGTALK_APP_SECRET: ${DINGTALK_APP_SECRET:-}
       DINGTALK_CORP_ID: ${DINGTALK_CORP_ID:-}
+      # ---------- 用户令牌认证（气泡对话）----------
+      # 本 compose 用的是「显式 environment 清单」，不是 env_file，
+      # 所以每个新变量都必须在这里列一行，否则 .env 里写了也进不了容器。
+      # USER_AUTH=1 后 /api/chat、/api/chat/stream、/api/sidebar 都要求业务系统令牌
+      USER_AUTH: ${USER_AUTH:-0}
+      USER_AUTH_PROVIDER: ${USER_AUTH_PROVIDER:-}
+      USER_AUTH_VERIFY_URL: ${USER_AUTH_VERIFY_URL:-}
+      USER_AUTH_QUERY_PARAM: ${USER_AUTH_QUERY_PARAM:-token}
+      USER_AUTH_TIMEOUT_MS: ${USER_AUTH_TIMEOUT_MS:-3000}
+      USER_AUTH_CACHE_SEC: ${USER_AUTH_CACHE_SEC:-300}
     ports:
       # 业务口：气泡 / embed.js / 对话接口
       - "${APP_BIND:-0.0.0.0}:${APP_PORT:-8787}:8787"
