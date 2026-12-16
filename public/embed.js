@@ -37,7 +37,9 @@
     }
     read()
     if (autoTimer) clearInterval(autoTimer)
-    autoTimer = setInterval(read, 60 * 1000)
+    // 3 秒轮询：宿主登录后令牌写入 localStorage 的时机不确定，缩短间隔让气泡尽快解锁，
+    // 无需用户手动刷新页面。读操作只是本地 localStorage，开销可以忽略。
+    autoTimer = setInterval(read, 3 * 1000)
   }
 
   if (document.querySelector('iframe[data-zto-ai-widget]')) return

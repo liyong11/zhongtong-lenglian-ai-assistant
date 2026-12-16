@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { renderMessage } from '../renderMessage.mjs'
 import { consumeSseStream } from '../streamResponse.mjs'
 import { createLauncherAnim } from '../launcherAnim.js'
@@ -326,6 +326,78 @@ try {
 function makeWelcome(text = `你好，我是${title.value}。可以问我订单查询、异常处理和操作指引。`) {
   return { role: 'assistant', content: text, welcome: true }
 }
+
+// ---------- 会话历史持久化 ----------
+// 刷新/重建 iframe 后保留对话，避免「会话直接没了」。按令牌摘要分桶，不同登录用户互不串台。
+// 只保存渲染需要的字段；pending/done/animationId 是流式动画的运行时状态，恢复时统一当作已完成。
+const CHAT_HISTORY_PREFIX = 'zto-ai-chat-history'
+const CHAT_HISTORY_LIMIT = 50
+let chatHistoryKey = CHAT_HISTORY_PREFIX
+let restoredUser = ''
+function tokenBucket(token) {
+  if (!token) return CHAT_HISTORY_PREFIX
+  let hash = 5381
+  for (let i = 0; i < token.length; i++) hash = ((hash << 5) + hash + token.charCodeAt(i)) | 0
+  return `${CHAT_HISTORY_PREFIX}-${(hash >>> 0).toString(36)}`
+}
+function saveHistory() {
+  try {
+    const list = messages.value
+      .filter(m => !m.pending && (m.content || m.thought))
+      .slice(-CHAT_HISTORY_LIMIT)
+      .map(m => ({
+        role: m.role,
+        content: m.content || '',
+        displayContent: m.displayContent ?? m.content ?? '',
+        welcome: !!m.welcome,
+        thought: m.thought || '',
+        thoughtOpen: !!m.thoughtOpen,
+        done: true,
+      }))
+    sessionStorage.setItem(chatHistoryKey, JSON.stringify({ messages: list, sessionId: sessionId.value }))
+  } catch { /* 隐私模式：存不了就算了，不影响对话 */ }
+}
+function restoreHistory(token) {
+  const bucket = tokenBucket(token)
+  const oldBucket = restoredUser
+  const bucketChanged = oldBucket !== bucket
+  restoredUser = bucket
+  chatHistoryKey = bucket
+  // 会话已经开始（有非欢迎消息）时，令牌续期/晚到只迁移存储桶，不从历史覆盖当前对话
+  const hasLiveChat = messages.value.some(m => !m.welcome && (m.content || m.thought))
+  if (hasLiveChat) {
+    if (bucketChanged) {
+      // 把当前对话写到新桶，避免下次刷新去读旧桶（或空桶）把会话弄丢
+      saveHistory()
+      try { if (oldBucket) sessionStorage.removeItem(oldBucket) } catch { /* 忽略 */ }
+    }
+    return
+  }
+  try {
+    const raw = sessionStorage.getItem(bucket)
+    const saved = raw ? JSON.parse(raw) : null
+    if (saved && Array.isArray(saved.messages) && saved.messages.length) {
+      messages.value = saved.messages.map(m => ({
+        role: m.role === 'user' ? 'user' : 'assistant',
+        content: m.content || '',
+        displayContent: m.displayContent ?? m.content ?? '',
+        welcome: !!m.welcome,
+        thought: m.thought || '',
+        thoughtOpen: !!m.thoughtOpen,
+        pending: false,
+        done: true,
+        animationId: 0,
+      }))
+      if (saved.sessionId) sessionId.value = saved.sessionId
+      return
+    }
+  } catch { /* 损坏的历史：忽略，走欢迎消息 */ }
+  if (bucketChanged || !messages.value.length) messages.value = [makeWelcome()]
+}
+// 令牌到达后再恢复对应桶的会话（可能晚于首屏）；无令牌场景在 onMounted 里直接恢复
+watch(authToken, (token) => {
+  if (token && restoredUser !== tokenBucket(token)) restoreHistory(token)
+})
 function minimize() {
   open.value = false
   notify('collapsed')
@@ -342,6 +414,7 @@ function toggleMaximize() {
 function resetChat() {
   messages.value = [makeWelcome(`你好，我是${title.value}。新的对话已开始。`)]
   sessionId.value = null
+  saveHistory() // 新对话立刻落盘，避免刷新后又回到旧会话
 }
 async function scrollToBottom() {
   await nextTick()
@@ -448,6 +521,7 @@ async function send(question = input.value) {
     answer.done = true
     startAnswerAnimation(answer)
     loading.value = false
+    saveHistory()
     await scrollToBottom()
   }
 }
@@ -467,6 +541,9 @@ onMounted(async () => {
   }
   window.addEventListener('message', authListener)
   tryReadParentToken()
+  // 同域读到令牌时 watch 会触发恢复；读不到（跨域等宿主推送）则先恢复默认桶，
+  // 令牌到达后 watch 再切到对应桶。
+  if (!authToken.value) restoreHistory('')
   clockTimer = setInterval(() => { nowTick.value = Date.now() }, 30 * 1000)
   restoreLauncherPos()
   if (full) openChat()

@@ -1006,6 +1006,12 @@ async function verifyUserToken(req) {
     const user = USER_AUTH_PROVIDER === 'ztocc'
       ? (data?.data || null)
       : (data && typeof data === 'object' ? (data.user || (data.data && data.data.user) || null) : null);
+    // 诊断日志：只在校验失败时打印网关返回的状态码与 body 摘要，成功路径静默。
+    // 不打印令牌本身；body 去掉换行并截断，避免把整段密文写进日志。
+    if (!ok) {
+      const safeBody = rawBody ? rawBody.replace(/\s+/g, ' ').slice(0, 300) : '(空)';
+      console.warn(`[AUTH] 校验失败 provider=${USER_AUTH_PROVIDER || 'generic'} status=${resp.status} body=${safeBody}`);
+    }
     if (USER_AUTH_CACHE_SEC > 0) {
       userAuthCache.set(key, { ok, user, expires: Date.now() + USER_AUTH_CACHE_SEC * 1000 });
       if (userAuthCache.size > 5000) {
@@ -1017,6 +1023,8 @@ async function verifyUserToken(req) {
     return ok ? { ok: true, user } : { ok: false, error: '登录已失效，请重新登录业务系统' };
   } catch (e) {
     // 校验服务不可达 / 超时：不放行，也不缓存失败，恢复后立即可用
+    // 同样只在异常时打印，便于区分「网关拒了」和「根本没连上网关」
+    console.warn(`[AUTH] 校验异常 provider=${USER_AUTH_PROVIDER || 'generic'} error=${e && e.message ? e.message : String(e)}`);
     return { ok: false, error: '用户认证服务暂时不可用，请稍后再试' };
   } finally {
     clearTimeout(timer);
