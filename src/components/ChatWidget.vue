@@ -39,6 +39,17 @@ function tryReadParentToken() {
   } catch { /* 跨域或隐私模式：走 postMessage 通道 */ }
 }
 
+// 向宿主索要令牌。postMessage 是一次性投递、没有缓冲：
+// 宿主若在 iframe 加载完成前就推过一次，那条消息会直接消失，
+// 之后只有「令牌值发生变化」才会再推 —— 用户看到的就是「第一次没认证，刷新才行」。
+// 由 iframe 主动发起请求，把单向投递变成请求-应答，从根上消除这个竞态窗口。
+function requestToken() {
+  if (!embedded) return
+  try {
+    window.parent.postMessage({ source: 'zto-ai-widget', type: 'auth-request' }, parentOrigin === '*' ? '*' : parentOrigin)
+  } catch { /* 跨域异常：忽略，宿主仍可主动 setToken */ }
+}
+
 const open = ref(false)
 const maximized = ref(false)
 const loading = ref(false)
@@ -264,6 +275,9 @@ function restoreLauncherPos(attempt = 0) {
 function openChat() {
   if (launcherAnim) launcherAnim.cancel() // 打开前停止待机动画，避免动画扩框覆盖聊天窗
   tryReadParentToken() // 每次打开都刷新一次，覆盖宿主重新登录/续期
+  // 跨域嵌入时再向宿主索要一次令牌：
+  // 用户点开就是为了用，此刻必须拿到最新登录态。也覆盖「宿主令牌在 iframe 加载后才写入」的情况。
+  requestToken()
   open.value = true
   if (!messages.value.length) messages.value.push(makeWelcome())
   notify(maximized.value ? 'maximized' : 'open')
@@ -536,11 +550,22 @@ onMounted(async () => {
     const next = typeof m.token === 'string' ? m.token : ''
     const changed = next !== authToken.value
     authToken.value = next
+    // 回执：告诉宿主「这一帧已经收到了」。
+    // 没有它的话，宿主侧无法区分「推过了」和「推成功了」——
+    // 一旦首推撞上 iframe 还没加载完，就只能等下一次令牌值变化，等于永久丢失。
+    if (next) {
+      try { window.parent.postMessage({ source: 'zto-ai-widget', type: 'token-ack' }, parentOrigin === '*' ? '*' : parentOrigin) } catch { /* 忽略 */ }
+    }
     // 令牌晚于首屏到达时，补拉一次业务数据（首屏可能被 401 拦下）
     if (changed && next) loadSidebar()
   }
   window.addEventListener('message', authListener)
   tryReadParentToken()
+  // 主动索要令牌：宿主可能在 iframe 准备好之前就把令牌推完了（首次加载最常见），
+  // 而 postMessage 没有缓冲区，错过就没了。所以由 iframe 侧发起一次握手，
+  // 宿主收到 auth-request 后把当前令牌再推一遍。
+  // 另外在点开气泡时再索要一次：那时用户真正要用，必须保证状态是新的。
+  if (embedded) requestToken()
   // 同域读到令牌时 watch 会触发恢复；读不到（跨域等宿主推送）则先恢复默认桶，
   // 令牌到达后 watch 再切到对应桶。
   if (!authToken.value) restoreHistory('')

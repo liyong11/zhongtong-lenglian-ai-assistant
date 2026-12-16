@@ -499,6 +499,35 @@ curl -s http://127.0.0.1:8787/api/ping
 管理鉴权 : 钉钉登录已启用（管理员 N 人，其余钉钉用户禁止登录）
 ```
 
+### ⚠️ `ADMIN_NO_AUTH=1` 会让 `ADMIN_TOKEN` 完全失效
+
+这是最容易踩的坑，而且是**静默**的：`.env` 里明明写了 `ADMIN_TOKEN`，启动横幅却只显示
+
+```
+管理鉴权 : 已关闭（ADMIN_NO_AUTH=1，仅限内网可达）
+```
+
+原因在 `isAdmin()` 第一行：`if (ADMIN_NO_AUTH) return true;` —— 直接放行，后面的 `ADMIN_TOKEN` 比对代码根本走不到。
+
+**实测**（`ADMIN_NO_AUTH=1` + `ADMIN_TOKEN=secret123`）：
+
+| 请求 `/api/admin/settings` 时带的令牌 | 结果 |
+| --- | --- |
+| 不带 | `200` |
+| 带错误令牌 | `200` |
+| 带正确令牌 | `200` |
+
+也就是说**三行全一样**，`ADMIN_TOKEN` 在这个组合下等于没配。想让它真正生效，`.env` 必须是：
+
+```bash
+ADMIN_NO_AUTH=0
+ADMIN_TOKEN=你的随机串
+```
+
+然后 `docker compose up -d`。改完横幅应变为 `管理鉴权 : 令牌（ADMIN_TOKEN）`。
+
+> 只有一种情况可以保留 `ADMIN_NO_AUTH=1`：管理口 `ADMIN_PORT` 只绑回环/内网，**网络层就打不到**。这时「免鉴权」是被网络边界兜住的。一旦管理口对外可达，这里就是敞开的——而且因为横幅不报错，你不会知道。
+
 如果显示 `钉钉登录已启用（未配置管理员，登录后请到「人员设置」勾选）`，说明第 2 步还没做，先按上面勾管理员。
 
 ### 4. 其余配置
@@ -542,13 +571,33 @@ USER_AUTH_PROVIDER=ztocc
 
 **判定方式**：网关对有效令牌返回 **HTTP 200**、无效令牌返回 **401/403**，服务端只看状态码。该接口业务体是加密的，明文请求会拿到空 body——这是正常的，**不影响身份判定**，不要因为 body 为空就当成令牌失效。
 
-宿主页面（jt.ztocc.com）只需加一行，embed.js 会自动读宿主 localStorage 的令牌并推给气泡 iframe（每分钟同步一次，覆盖续期）：
+服务端把网关结果分成三类，**不会一律当「令牌无效」**：
+
+| 网关响应 | 服务端处理 | 用户看到的提示 |
+| --- | --- | --- |
+| `200` | 放行，结果按 `USER_AUTH_CACHE_SEC` 缓存 | — |
+| `401 / 403` | 判定令牌无效，**短缓存 10 秒**（防止无效令牌刷网关） | `登录已失效，请重新登录业务系统` |
+| `5xx` | **不缓存**，如实报告上游故障 | `用户认证服务暂时不可用，请稍后再试` |
+| 超时 / 连不上 | **不缓存**，恢复后立即可用 | `用户认证服务暂时不可用，请稍后再试` |
+
+> 5xx 单独区分很重要：网关抖十几秒时，如果把它当成「令牌无效」并缓存，用户会被踢出去、被要求重新登录，而重新登录根本没用（令牌本来是对的），排查方向被彻底带偏。
+
+宿主页面（jt.ztocc.com）只需加一行，embed.js 会自动读宿主 localStorage 的令牌并推给气泡 iframe（每 **3 秒**同步一次，覆盖续期与令牌恢复）：
 
 ```html
 <script src="https://气泡域名/embed.js" data-title="小冷" data-auto-token></script>
 ```
 
-`data-auto-token` 依次读取 `MICRO_APP_MAIN_TOKEN_KEY`、`APP_TOKEN_KEY`、`authorization` 三个 localStorage key，取到即作为登录令牌。若不希望自动读取，可去掉该属性，改为手动传：
+`data-auto-token` 依次读取 `MICRO_APP_MAIN_TOKEN_KEY`、`APP_TOKEN_KEY`、`authorization` 三个 localStorage key。若宿主把令牌存在别的 key 里，用 `data-token-key` 显式声明，避免猜错：
+
+```html
+<script src="https://气泡域名/embed.js" data-title="小冷"
+        data-auto-token data-token-key="MY_APP_TOKEN"></script>
+```
+
+> 兜底用的 `authorization` 可能是任意结构的 JSON，加 `data-token-key` 可以彻底规避「从看起来像的 key 里取到一串不是令牌的东西」这类误判。
+
+若不希望自动读取，可去掉该属性，改为手动传：
 
 ```html
 <script src="https://气泡域名/embed.js" data-title="小冷"></script>
@@ -557,6 +606,31 @@ USER_AUTH_PROVIDER=ztocc
   // 用户登出时：window.ZtoChatAuth.clearToken()
 </script>
 ```
+
+#### 令牌投递机制（为什么不需要额外处理 iframe 重建）
+
+跨域 iframe 里气泡读不到宿主的 localStorage，令牌只能靠 `postMessage` 送进去。这里有个容易踩的坑：**`postMessage` 没有缓冲**，iframe 还没加载完就推，消息直接消失，之后也不会重发——表现就是「第一次打开没认证，刷新一次好了」。
+
+本项目的做法是**请求-应答握手**，不依赖单向推送的时序：
+
+```
+iframe 加载完成 / 用户点开气泡
+        │  postMessage { source:'zto-ai-widget', type:'auth-request' }   ← 主动索要
+        ▼
+宿主 embed.js 收到请求 → 重新读一趟 localStorage → postMessage 令牌 → 标记「这一帧已同步」
+        │
+        ▼
+iframe 收到令牌 → postMessage { type:'token-ack' } 回执 → 用令牌请求 /api/sidebar
+```
+
+要点：
+
+- **`auth-request` 由 iframe 主动发起**，所以无论 iframe 是首次加载、被 SPA 路由销毁重建、还是原地 reload，都一定会重新握一次手。
+- **`frameSynced` 与「令牌值」解耦**。原先只在令牌值变化时才补推，iframe 换了一帧但令牌没变就永远补不上；现在按帧记录，新帧一律重推。
+- **重复执行 embed.js 不会复用旧闭包**。状态挂在 `window.__ztoAiAuthState`，二次执行时重新绑定当前 iframe，不再指向已被移除的旧 frame。
+- 3 秒轮询仍在，但只用来看护令牌续期/登出，握手不依赖它。
+
+所以宿主侧只要正确放置 `embed.js`，**不需要**在路由切换后手动调 `setToken`。若确实遇到特殊情况（例如宿主自己接管了 iframe），可以调 `window.ZtoChatAuth.resync()` 强制重推一次。
 
 #### 备选：同域反代部署（本项目未采用，供参考）
 

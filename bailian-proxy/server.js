@@ -989,13 +989,20 @@ async function verifyUserToken(req) {
     const rawBody = await resp.text();
     let data = null;
     try { data = JSON.parse(rawBody); } catch (e) { data = null; }
+    // 区分三类结果，不能一律当「令牌无效」：
+    //   ok        = 令牌有效
+    //   invalid   = 网关明确拒了（401/403），令牌真的无效 → 可以短缓存
+    //   unavailable = 网关自己出问题（5xx）→ 令牌可能完全正常，不能判成无效，
+    //                 更不能缓存，否则网关抖十几秒，用户就被踢出去并要求重新登录，
+    //                 而重新登录根本没用（令牌本来是对的），排查方向被彻底带偏。
+    const upstreamUnavailable = resp.status >= 500;
     let ok = resp.ok;
     if (USER_AUTH_PROVIDER === 'ztocc') {
       // 鲸天网关在 token 有效时返回 200、无效时返回 401/403；
       // 业务体要求加密，明文请求会拿到空 body，但状态码就是身份判定结果。
       ok = resp.status === 200;
       // 若网关偶尔返回可读业务体，以其中 code 为准二次确认，避免误放行。
-      if (data && typeof data === 'object' && data.code !== undefined) {
+      if (ok && data && typeof data === 'object' && data.code !== undefined) {
         ok = String(data.code) === '200' && data.success !== false;
       }
     } else if (ok && data && typeof data === 'object') {
@@ -1010,20 +1017,31 @@ async function verifyUserToken(req) {
     // 不打印令牌本身；body 去掉换行并截断，避免把整段密文写进日志。
     if (!ok) {
       const safeBody = rawBody ? rawBody.replace(/\s+/g, ' ').slice(0, 300) : '(空)';
-      console.warn(`[AUTH] 校验失败 provider=${USER_AUTH_PROVIDER || 'generic'} status=${resp.status} body=${safeBody}`);
+      console.warn('[AUTH] 校验失败 provider=' + (USER_AUTH_PROVIDER || 'generic')
+        + ' status=' + resp.status + (upstreamUnavailable ? '（上游不可用，非令牌问题）' : '')
+        + ' body=' + safeBody);
     }
-    if (USER_AUTH_CACHE_SEC > 0) {
-      // 成功缓存较久（给网关挡压力）；失败只缓存很短时间，
-      // 避免令牌在过期边缘偶发失效后被缓存 5 分钟、恢复后仍长期 401。
-      const ttl = ok ? USER_AUTH_CACHE_SEC : Math.min(USER_AUTH_CACHE_SEC, 10);
-      userAuthCache.set(key, { ok, user, expires: Date.now() + ttl * 1000 });
+    if (ok && USER_AUTH_CACHE_SEC > 0) {
+      // 只有成功结果进缓存（给网关挡压力）。
+      userAuthCache.set(key, { ok, user, expires: Date.now() + USER_AUTH_CACHE_SEC * 1000 });
       if (userAuthCache.size > 5000) {
         const now = Date.now();
         for (const [k, v] of userAuthCache) if (v.expires <= now) userAuthCache.delete(k);
         if (userAuthCache.size > 5000) userAuthCache.clear();
       }
+    } else if (!ok && !upstreamUnavailable && USER_AUTH_CACHE_SEC > 0) {
+      // 失败结果只在「网关明确判定无效」时短暂缓存，防止有人拿无效令牌刷网关。
+      // 5xx 绝不缓存 —— 那是网关的问题，缓存等于把网关的抖动放大成用户被踢。
+      const minTtl = Math.min(USER_AUTH_CACHE_SEC, 10);
+      userAuthCache.set(key, { ok, user, expires: Date.now() + minTtl * 1000 });
     }
-    return ok ? { ok: true, user } : { ok: false, error: '登录已失效，请重新登录业务系统' };
+    if (ok) return { ok: true, user };
+    // 网关 5xx：如实告诉前端「认证服务暂时不可用」，不要谎报「登录已失效」。
+    // 前者用户知道该等一等，后者会让用户去做无效的重新登录。
+    if (upstreamUnavailable) {
+      return { ok: false, error: '用户认证服务暂时不可用，请稍后再试', unavailable: true };
+    }
+    return { ok: false, error: '登录已失效，请重新登录业务系统' };
   } catch (e) {
     // 校验服务不可达 / 超时：不放行，也不缓存失败，恢复后立即可用
     // 同样只在异常时打印，便于区分「网关拒了」和「根本没连上网关」
