@@ -1013,7 +1013,10 @@ async function verifyUserToken(req) {
       console.warn(`[AUTH] 校验失败 provider=${USER_AUTH_PROVIDER || 'generic'} status=${resp.status} body=${safeBody}`);
     }
     if (USER_AUTH_CACHE_SEC > 0) {
-      userAuthCache.set(key, { ok, user, expires: Date.now() + USER_AUTH_CACHE_SEC * 1000 });
+      // 成功缓存较久（给网关挡压力）；失败只缓存很短时间，
+      // 避免令牌在过期边缘偶发失效后被缓存 5 分钟、恢复后仍长期 401。
+      const ttl = ok ? USER_AUTH_CACHE_SEC : Math.min(USER_AUTH_CACHE_SEC, 10);
+      userAuthCache.set(key, { ok, user, expires: Date.now() + ttl * 1000 });
       if (userAuthCache.size > 5000) {
         const now = Date.now();
         for (const [k, v] of userAuthCache) if (v.expires <= now) userAuthCache.delete(k);
