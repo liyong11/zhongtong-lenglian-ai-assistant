@@ -1123,11 +1123,22 @@ function userLabelFromReq(req) {
   } catch { return ''; }
 }
 
+// 访问日志时间戳：本地时间（Dockerfile 里 TZ=Asia/Shanghai）到毫秒，便于直接看时段。
+// 之前日志靠 docker logs --timestamps 才带时间，平时 `docker logs -f` 看不到，排障要额外拼参数。
+function logTimestamp(ms) {
+  const d = new Date(ms);
+  const pad = (n, w) => String(n).padStart(w, '0');
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1, 2) + '-' + pad(d.getDate(), 2)
+    + ' ' + pad(d.getHours(), 2) + ':' + pad(d.getMinutes(), 2) + ':' + pad(d.getSeconds(), 2)
+    + '.' + pad(d.getMilliseconds(), 3);
+}
+
 function logAccess(req, res, startedAt) {
   if (!ACCESS_LOG) return;
   const reqPath = String(req.url || '').split('?')[0];
   if (ACCESS_LOG_SKIP_PING && reqPath === '/api/ping') return;
-  const ms = Date.now() - startedAt;
+  const now = Date.now();
+  const ms = now - startedAt;
   const port = req.socket.localPort;
   const plan = ADMIN_ENABLED ? (port === ADMIN_PORT ? 'admin' : 'biz') : 'single';
   // 域名与协议仅用于展示，不参与判断
@@ -1135,7 +1146,8 @@ function logAccess(req, res, startedAt) {
   const proto = resolveScheme(req);
   const ip = clientIp(req);
   const user = userLabelFromReq(req);
-  console.log('[access] ' + ip + (user ? ' [' + user + ']' : '') + ' ' + plan + ':' + port + ' ' + proto + '://' + host
+  console.log('[access] ' + logTimestamp(now) + ' ' + ip + (user ? ' [' + user + ']' : '')
+    + ' ' + plan + ':' + port + ' ' + proto + '://' + host
     + ' ' + req.method + ' ' + reqPath + ' ' + res.statusCode + ' ' + ms + 'ms');
 }
 
