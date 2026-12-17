@@ -230,6 +230,8 @@ a.staff-ding:hover{background:#d0f1ee;color:#08655f}
 .composer{margin:14px;border:1px solid var(--border-strong);border-radius:16px;background:#fff;box-shadow:0 4px 18px rgba(15,31,45,.05);overflow:hidden;transition:border-color .15s var(--ease),box-shadow .15s var(--ease)}
 .composer:focus-within{border-color:var(--primary);box-shadow:0 0 0 4px var(--primary-ring)}
 .auth-notice{padding:10px 16px;background:#fff7e6;color:#a35c00;font-size:12px;line-height:1.5;border-bottom:1px solid #ffe2b3}
+/* 未登录时消息区只留一句提示，不渲染欢迎语/常见问题/下载入口 */
+.auth-empty-hint{display:flex;align-items:center;justify-content:center;height:100%;min-height:120px;color:#8a97a3;font-size:13px;text-align:center;padding:0 24px}
 .composer textarea:disabled{background:#f8fafc;color:var(--ink-4);cursor:not-allowed}
 .composer textarea{display:block;width:100%;height:78px;padding:13px 16px;border:0;outline:0;resize:none;color:#1e293b;font-size:15px;line-height:1.6}
 .composer textarea::placeholder{color:var(--ink-4)}

@@ -138,7 +138,7 @@ function playBlink() {
 }
 function scheduleBlink() {
   blinkTimer = setTimeout(() => {
-    if (blinkReady.value) playBlink()
+    if (blinkReady.value && canLauncherAnim.value) playBlink()
     scheduleBlink()
   }, 3000 + Math.random() * 2500)
 }
@@ -477,8 +477,15 @@ function chunkText(data) {
 
 // ---------- 生成过程状态：真实进度（思考流来自应用 thoughts，不再用定时器模拟步骤） ----------
 // 拉取侧边栏业务数据；开启用户认证后需带令牌。
-// 未登录时后端仍返回 200，但只给 brand（外观），此时 merge 而非整体替换 ——
-// 整体替换会把已经拿到的值班表 / FAQ / 下载链接冲成 undefined。
+// 未登录时后端仍返回 200，但只给 brand（外观）。
+//
+// 这里必须区分「登录态」和「降级态」：
+//   · 登录态（authed !== false）：业务数据完整下发，整体替换
+//   · 降级态（authed === false）：只有 brand，**不能 merge** ——
+//     之前用 `{...sidebar.value, ...data.config}` 合并，降级响应里没有 faq / downloads /
+//     onDuty，合并等于「保留旧值」，于是用户登录后登出（或令牌失效）时，
+//     上一次登录拿到的 FAQ / 值班表 / 下载链接仍留在页面上继续展示。
+//     后端已经按 authed 标记让我们区分了，前端照做即可。
 async function loadSidebar() {
   try {
     const headers = {}
@@ -486,7 +493,13 @@ async function loadSidebar() {
     const config = await fetch(apiUrl('/api/sidebar'), { headers })
     if (!config.ok) return
     const data = await config.json()
-    if (data.success && data.config) sidebar.value = { ...sidebar.value, ...data.config }
+    if (!data.success || !data.config) return
+    if (data.authed === false) {
+      // 未登录：只留下外观，业务数据全部清掉（欢迎语里的快捷入口 / 侧栏 FAQ 也跟着消失）
+      sidebar.value = { brand: data.config.brand || {}, onDuty: {}, faq: [], downloads: [], staff: [] }
+      return
+    }
+    sidebar.value = { ...sidebar.value, ...data.config }
   } catch { /* 网络异常：保留上次数据 */ }
 }
 
@@ -606,7 +619,10 @@ onMounted(async () => {
     online.value = pingData.configured === true
     authRequired.value = pingData.authRequired === true
     await loadSidebar()
-    // 眨眼：预加载半眯/全闭帧（存在才启用），成功后开始定时眨眼
+    // 眨眼：预加载半眯/全闭帧（存在才启用），成功后开始定时眨眼。
+    // 眨眼只是切换同一个已缓存 URL 的图片（-half / -blink 均为 max-age=86400），
+    // 不会产生重复网络请求，所以保留自动眨眼；这与「悬浮球默认静止」不冲突：
+    // 静止指的是不做位移/漂浮动作，眨眼是纯帧切换。
     if (launcherIsImage.value && blinkImage.value && !reduceMotion) {
       const preHalf = new Image()
       preHalf.onload = () => { halfReady.value = true }
@@ -712,7 +728,7 @@ onUnmounted(() => {
               </div>
             </div>
           </div>
-          <div class="aside-card grow">
+          <div v-if="quickQuestions.length" class="aside-card grow">
             <span class="eyebrow">常见问题</span>
             <button v-for="item in quickQuestions" :key="item.q" type="button" class="quick-link" @click="send(item.q)">{{ item.q }}<span>›</span></button>
           </div>
@@ -732,6 +748,11 @@ onUnmounted(() => {
             </div>
           </div>
           <div ref="messageList" class="message-list" aria-live="polite">
+            <!-- 未登录时整块内容不渲染：既没有欢迎语，也没有常见问题/下载入口。
+                 后端 /api/sidebar 在 authed:false 时已经不下发业务数据，
+                 但欢迎语是前端本地生成的（makeWelcome），这里必须挡住。 -->
+            <div v-if="authBlocked" class="auth-empty-hint">请先登录业务系统后再使用智能助理</div>
+            <template v-else>
             <div v-for="(message, index) in messages" :key="index" class="message" :class="[message.role, { welcome: message.welcome }]">
               <span class="message-avatar" :class="{ 'has-image': message.role === 'assistant' && avatarIsImage }"><img v-if="message.role === 'assistant' && avatarIsImage" :src="avatar" alt=""><template v-else>{{ message.role === 'assistant' ? avatarText : '我' }}</template></span>
               <div class="message-bubble" :class="{ streaming: message.pending }">
@@ -774,6 +795,7 @@ onUnmounted(() => {
                 <span v-else-if="message.pending" class="stream-cursor" aria-hidden="true"></span>
               </div>
             </div>
+            </template>
           </div>
           <div class="composer">
             <div v-if="authBlocked" class="auth-notice" role="status">请先登录业务系统后再使用智能助理</div>

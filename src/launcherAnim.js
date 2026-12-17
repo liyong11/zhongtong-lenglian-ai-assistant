@@ -326,7 +326,11 @@ export function createLauncherAnim(options) {
   }
 
   return {
-    start() { const m = mark(); if (m) m.classList.add('bob'); schedule() },
+    // 悬浮球默认静止：不加上常驻 bobbing 动画、不启动随机动作调度。
+    // 只有鼠标移上来才通过 setHover(true) 进入预览循环（previewLoop），移开就停。
+    // 原来这里是 `m.classList.add('bob'); schedule()` —— 球会一直上下浮动，
+    // 且每 3.6~6.8s 随机播一个动作，用户反馈「不该自己动」。
+    start() { /* 保持静止，等待 hover 触发 */ },
     setHover,
     // 打开聊天窗/拖动球前调用：停止当前动作与扩框、清理粒子，避免与打开/拖动的外层状态机冲突
     cancel() {
