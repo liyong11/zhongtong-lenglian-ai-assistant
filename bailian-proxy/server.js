@@ -801,7 +801,10 @@ function isTrustedProxy(ip) {
 // 会被 proxy_add_x_forwarded_for 原样保留在最左边，从右往左取才安全。
 function clientIp(req) {
   const remote = normalizeIp(req.socket && req.socket.remoteAddress);
-  if (!isTrustedProxy(remote)) return remote || 'unknown';
+  // remote 为空（socket 异常/UDS 等拿不到对端地址）时不要直接判成 unknown：
+  // 这时 nginx 通常仍会传 X-Real-IP，把它丢了日志里就全是 unknown（无法定位用户）。
+  // 可信代理判断只在 remote 有值时才做，空 remote 直接进下面的头解析兜底。
+  if (remote && !isTrustedProxy(remote)) return remote;
 
   // 1) X-Real-IP：nginx 单值覆盖，最可靠
   const realIp = normalizeIp(req.headers['x-real-ip']);
@@ -1090,6 +1093,36 @@ function isAdminPath(pathname, method) {
 const ACCESS_LOG = !/^(0|false|no|off)$/i.test(String(process.env.ACCESS_LOG || ''));
 const ACCESS_LOG_SKIP_PING = !/^(0|false|no|off)$/i.test(String(process.env.ACCESS_LOG_SKIP_PING || '1'));
 
+// 访问日志里的「用户」标识：从本次请求的令牌（Authorization / authtoken 头）算出
+// 摘要，再到 userAuthCache 里取校验通过时缓存下来的 user 对象，挑一个可读的显示名。
+// 取不到（未登录 / 静态资源 / 没带令牌 / 缓存已过期）就返回空串，日志里不占位。
+// 不打印令牌本身 —— 令牌是登录凭据，落日志等于把密码写进文件。
+function userLabelFromReq(req) {
+  try {
+    const token = extractUserToken(req);
+    if (!token) return '';
+    const key = crypto.createHash('sha256').update(token).digest('hex');
+    const hit = userAuthCache.get(key);
+    if (!hit || !hit.ok || !hit.user) return '';
+    const u = hit.user;
+    // 鲸天网关返回的 user 字段名不固定，按常见命名依次兜底；只取短字符串，避免把整段对象打进日志
+    const pick = (obj, keys) => {
+      for (const k of keys) {
+        const v = obj && obj[k];
+        if (typeof v === 'string' && v.trim() && v.trim().length <= 40) return v.trim();
+      }
+      return '';
+    };
+    const name = pick(u, ['realName', 'userName', 'nickName', 'name', 'loginName', 'account', 'userCode']);
+    const phone = pick(u, ['phone', 'mobile', 'mobilePhone', 'tel', 'telephone']);
+    const id = pick(u, ['id', 'userId', 'userCode']);
+    if (name && phone) return name + '(' + phone + ')';
+    if (name) return name;
+    if (phone) return phone;
+    return id;
+  } catch { return ''; }
+}
+
 function logAccess(req, res, startedAt) {
   if (!ACCESS_LOG) return;
   const reqPath = String(req.url || '').split('?')[0];
@@ -1101,7 +1134,8 @@ function logAccess(req, res, startedAt) {
   const host = String(req.headers['x-forwarded-host'] || req.headers.host || '-').split(',')[0].trim() || '-';
   const proto = resolveScheme(req);
   const ip = clientIp(req);
-  console.log('[access] ' + ip + ' ' + plan + ':' + port + ' ' + proto + '://' + host
+  const user = userLabelFromReq(req);
+  console.log('[access] ' + ip + (user ? ' [' + user + ']' : '') + ' ' + plan + ':' + port + ' ' + proto + '://' + host
     + ' ' + req.method + ' ' + reqPath + ' ' + res.statusCode + ' ' + ms + 'ms');
 }
 
