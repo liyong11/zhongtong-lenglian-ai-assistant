@@ -281,6 +281,15 @@ function openChat() {
   open.value = true
   if (!messages.value.length) messages.value.push(makeWelcome())
   notify(maximized.value ? 'maximized' : 'open')
+  // 恢复的历史记录默认停在顶部，而用户打开气泡是想看最新一条 ——
+  // 展开后再滚到底。等两帧：一帧让 chat-window 的 v-if 渲染出来，
+  // 一帧让 .message-list 拿到真实高度（否则 scrollHeight 还是 0）。
+  scrollToLatest()
+}
+async function scrollToLatest() {
+  await nextTick()
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))
+  await scrollToBottom()
 }
 
 // ---------- 聊天窗拖动：按住标题栏移动位置；standalone 直接改窗口 left/bottom，嵌入转发给外层移动 iframe ----------

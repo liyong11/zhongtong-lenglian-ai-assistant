@@ -909,14 +909,29 @@ function isBlockedHost(hostname) {
 }
 
 // ---------- 静态文件 ----------
-// reqPath 为请求路径，用于区分「气泡页」与「后台/登录页」的 iframe 策略
+// 静态资源缓存策略。原来的 no-cache 是「每次都要回源确认」，对内容永不变化的
+// 预设图 / 带哈希的构建产物完全没必要 —— 气泡的眨眼动画每 3~5 秒切一次图，
+// 一个在线用户一分钟就能产生几十次无意义的图片请求，人多之后全是这种流量。
+// 按路径分三类：
+//   /assets/*  构建产物，文件名带内容哈希 → 永久缓存（immutable）
+//   /presets/* 预设形象图，路径固定、内容不变 → 长缓存（1 天；换图要改文件名/清浏览器缓存）
+//   其余（index.html、embed.js 等）→ 仍 no-cache，必须随时拿到新版本，否则改完不生效
+function staticCacheControl(reqPath, ext) {
+  const p = String(reqPath || '');
+  if (p.startsWith('/assets/')) return 'public, max-age=31536000, immutable';
+  if (p.startsWith('/presets/')) return 'public, max-age=86400';
+  // 非 html 的其余文件同样安全长缓存（目前没有这类文件；留口子避免误伤）
+  if (ext && ext !== '.html' && p !== '/embed.js') return 'public, max-age=3600';
+  return 'no-cache';
+}
+
 function serveFile(res, filePath, reqPath) {
   fs.readFile(filePath, (err, buf) => {
     if (err) { send(res, 404, { error: 'not found' }); return; }
     const ext = path.extname(filePath).toLowerCase();
     const headers = {
       'Content-Type': MIME[ext] || 'application/octet-stream',
-      'Cache-Control': 'no-cache',
+      'Cache-Control': staticCacheControl(reqPath, ext),
       'X-Content-Type-Options': 'nosniff'
     };
     if (ext === '.html') {
