@@ -418,8 +418,13 @@ function restoreHistory(token) {
   if (bucketChanged || !messages.value.length) messages.value = [makeWelcome()]
 }
 // 令牌到达后再恢复对应桶的会话（可能晚于首屏）；无令牌场景在 onMounted 里直接恢复
+// 令牌变化（登录 / 登出 / 续期）必须同时重拉侧边栏：
+//   · 登录后 token 到来 → 拿到完整 FAQ / 值班表 / 下载链接
+//   · token 被清空（宿主登出或 localStorage 里的令牌失效）→ /api/sidebar 回到 authed:false，
+//     必须重新拉一次，否则上一个登录态拿到的 FAQ 会一直留在页面上（侧边栏还显示「常见问题」）
 watch(authToken, (token) => {
   if (token && restoredUser !== tokenBucket(token)) restoreHistory(token)
+  loadSidebar()
 })
 function minimize() {
   open.value = false
@@ -570,7 +575,6 @@ onMounted(async () => {
     const m = event.data
     if (!m || m.source !== 'zto-ai-widget-auth' || m.type !== 'token') return
     const next = typeof m.token === 'string' ? m.token : ''
-    const changed = next !== authToken.value
     authToken.value = next
     // 回执：告诉宿主「这一帧已经收到了」。
     // 没有它的话，宿主侧无法区分「推过了」和「推成功了」——
@@ -578,8 +582,10 @@ onMounted(async () => {
     if (next) {
       try { window.parent.postMessage({ source: 'zto-ai-widget', type: 'token-ack' }, parentOrigin === '*' ? '*' : parentOrigin) } catch { /* 忽略 */ }
     }
-    // 令牌晚于首屏到达时，补拉一次业务数据（首屏可能被 401 拦下）
-    if (changed && next) loadSidebar()
+    // 业务数据（faq / 值班表 / 下载链接）的重新拉取统一由 watch(authToken) 负责，
+    // 无论是「令牌晚到」还是「令牌被清空」都要重拉：
+    //   令牌被清空时不重拉 → sidebar.faq 还留着上一个登录态的 FAQ，
+    //   表现为「提示请先登录，但侧栏常见问题还在」（登出后残留）。
   }
   window.addEventListener('message', authListener)
   tryReadParentToken()
