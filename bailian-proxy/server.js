@@ -72,7 +72,13 @@ const USER_AUTH_CACHE_SEC = envNum('USER_AUTH_CACHE_SEC', 300, 0);
 const USER_AUTH_QUERY_PARAM = String(process.env.USER_AUTH_QUERY_PARAM || 'token');
 // 预设协议：ztocc = 鲸天/中通冷链网关（裸 token + authtoken/Authorization 双头 + POST body）
 const USER_AUTH_PROVIDER = String(process.env.USER_AUTH_PROVIDER || '').toLowerCase();
-const ZTOCC_VERIFY_URL = 'https://gateway.ztocc.com/uas/user/queryDetailInfo';
+// 鲸天网关在服务端所在网络里只有内网入口，且是明文 http（不是 https）：
+//   http://gateway.ll.ztosys.com  → 内网可达，服务端只能走这个
+//   https://gateway.ztocc.com     → 公网域名，服务器出不去／主动屏蔽
+// 之前默认写死公网域名，部署在私有网络的服务器每次校验都卡满 3 秒超时，
+// 表现为「登录已失效 / 认证服务暂时不可用」，且网关日志里一条请求都看不到。
+// 默认改内网 http 地址；别处部署用 USER_AUTH_VERIFY_URL 显式覆盖即可。
+const ZTOCC_VERIFY_URL = 'http://gateway.ll.ztosys.com/uas/user/queryDetailInfo';
 const ZTOCC_PLATFORM_CODE = 'ZTOCC_PLAFROM';
 const userAuthCache = new Map(); // token 的 sha256 -> { ok, user, expires }
 

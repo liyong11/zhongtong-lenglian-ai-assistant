@@ -567,7 +567,9 @@ USER_AUTH=1
 USER_AUTH_PROVIDER=ztocc
 ```
 
-鲸天登录令牌存在 `localStorage.MICRO_APP_MAIN_TOKEN_KEY`（cookie 里的 `token` 优先）。服务端拿它 POST 到 `https://gateway.ztocc.com/uas/user/queryDetailInfo`，带 `authtoken` 和裸 `Authorization` 头（**没有 Bearer 前缀**）。
+鲸天登录令牌存在 `localStorage.MICRO_APP_MAIN_TOKEN_KEY`（cookie 里的 `token` 优先）。服务端拿它 POST 到 `http://gateway.ll.ztosys.com/uas/user/queryDetailInfo`（内网明文），带 `authtoken` 和裸 `Authorization` 头（**没有 Bearer 前缀**）。
+
+> ⚠️ **别用公网域名 `gateway.ztocc.com`**。服务器跑在业务内网，那个域名出不去（会 3 秒超时，日志里只看到 `校验异常 ... aborted`，网关上一条请求都没有），表现为「登录已失效 / 认证服务暂时不可用」。内网入口是 `gateway.ll.ztosys.com`，而且是 **http 不是 https**。用 `USER_AUTH_VERIFY_URL` 显式写就能绕开默认值；留空则走默认的内网 http 地址。
 
 **判定方式**：网关对有效令牌返回 **HTTP 200**、无效令牌返回 **401/403**，服务端只看状态码。该接口业务体是加密的，明文请求会拿到空 body——这是正常的，**不影响身份判定**，不要因为 body 为空就当成令牌失效。
 
@@ -874,8 +876,8 @@ https://你的域名/api/auth/dingtalk/callback
 | `ADMIN_SESSION_TTL_HOURS` | `168` | 后台登录态有效期（小时），默认 7 天 |
 | `TRUST_PROXY` | 本机 + RFC1918 | 可信反代网段，见上文说明 |
 | `USER_AUTH` | `0` | `1` = 对话接口要求业务系统登录令牌。开启后 `/api/chat`、`/api/chat/stream`、`/api/sidebar` 都需令牌，`/api/ping` 保持匿名。详见[接入业务系统用户登录](#6-接入业务系统用户登录跨域名场景) |
-| `USER_AUTH_PROVIDER` | 空 | 预设协议。填 `ztocc` 接鲸天网关（校验地址可留空，走内置 `gateway.ztocc.com`） |
-| `USER_AUTH_VERIFY_URL` | 空 | 通用模式的令牌校验接口。`USER_AUTH=1` 时若此项为空且 `USER_AUTH_PROVIDER` 不是 `ztocc`，**服务拒绝启动** |
+| `USER_AUTH_PROVIDER` | 空 | 预设协议。填 `ztocc` 接鲸天网关（校验地址可留空，走内置内网 `gateway.ll.ztosys.com`） |
+| `USER_AUTH_VERIFY_URL` | 空 | 令牌校验接口。留空时 `ztocc` 走内置内网地址 `http://gateway.ll.ztosys.com/...`。`USER_AUTH=1` 且 `USER_AUTH_PROVIDER` 不是 `ztocc` 时此项必须填，否则**服务拒绝启动** |
 | `USER_AUTH_QUERY_PARAM` | `token` | 通用模式：令牌的查询参数名 |
 | `USER_AUTH_TIMEOUT_MS` | `3000` | 校验接口超时（毫秒）。超时按失败处理（fail-closed） |
 | `USER_AUTH_CACHE_SEC` | `300` | 令牌校验结果缓存秒数，`0` = 不缓存。避免每条 SSE 都打业务系统接口。⚠️ 缓存只按「成功/失败」布尔值写，**不区分「令牌真的无效」与「网关 5xx 抖动」**——网关返 502 时该令牌会被判无效并锁 5 分钟，期间网关已恢复也仍 401。首次上线观察期建议设 `0` |
